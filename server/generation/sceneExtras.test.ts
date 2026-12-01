@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { parseSceneExtras, buildSceneExtrasNote, personExtrasInEmptyRoom, lookupAction, buildExtraSentence,preserveActionConditions } from './sceneExtras';
+import { parseSceneExtras, buildSceneExtrasNote, personExtrasInEmptyRoom, lookupAction, buildExtraSentence,preserveActionConditions,WAVE_EN } from './sceneExtras';
 import { composeEditInstruction } from './orchestrator';
 
 test('parse: drops blanks and non-strings, trims, cuts at 200', () => {
@@ -43,7 +43,7 @@ test('colloquial exuberance retains cheering instead of playing alone without in
 });
 test('separate operator action clauses are preserved when one clause is colloquial cheering',()=>{
  const action=lookupAction('一人はしゃいでる / 手を振る')!;
- assert.equal(action.en,'is cheering and waves');
+ assert.equal(action.en,'is cheering and '+WAVE_EN('one hand'));
  assert.equal(lookupAction('一人はしゃいでる、片手を肩の高さに上げる'),null);
 });
 test('a lossy short translation cannot discard the operator-requested support surface and hand',()=>{

@@ -1,6 +1,8 @@
 # 引き継ぎメモ（Speculative Memory）
 
-最終更新: 2026-10-21 夜。別アカウントの Claude Code が、メモリ・会話履歴なしで作業を引き継ぐためのメモ。最初に全部読む。
+詳細は docs/HANDOVER-DETAIL.md（1回の撮影の流れ、API、設定、画面、運用、ログ、テスト、決定の理由、用語集）。
+
+最終更新: 2026-11-06 16:10 ごろ（10章の変更記録と直近の状態、8章の「直したもの」と残課題、5章の検査・再試行の説明を、11-06 14:45〜16:10 の作業で更新）。別アカウントの Claude Code が、メモリ・会話履歴なしで作業を引き継ぐためのメモ。最初に全部読む。
 このリポジトリは GitHub で公開（public）。秘密・個人が写った画像は絶対にコミットしない。
 古い経緯（TouchDesigner 時代など）は末尾の「付録: 過去の経緯」にまとめた。旧版は git 履歴にある。
 
@@ -12,7 +14,9 @@
 
 ### 進め方
 1. **確認するのは次の4つだけ**: 削除、コミット、公開（push・Funnel・共有）、課金が走る実行。それ以外は決めて、実行して、報告する。「許可聞きすぎ」と言われた。推奨案を選んで進める。
-2. **課金 API は使わない**（Gemini など）。いまの構成は全部ローカル（ComfyUI + Ollama）。`GEMINI_API_KEY` が `.env.local` にあっても呼ばない。課金が走る処理を無目的に回さない。課金が実際に起きたときだけ金額を報告する。
+2. **課金 API は使わない**（Gemini など）。既定の構成は全部ローカル（ComfyUI + Ollama）。`GEMINI_API_KEY` が `.env.local` にあっても呼ばない。課金が走る処理を無目的に回さない。課金が実際に起きたときだけ金額を報告する。
+   - **例外**: ユーザーが「Gemini で生成して」と明示したときだけ、その回数だけ走らせる（2026-11-06 は 14:57 まで Gemini で走り、その後 Local に戻した。10章）。走らせる前に、自動生成が止まっていること（`submissionHold: true`）を確認する。chain のまま Generate を押すと、結果が出るたびに次の課金が走り続ける。
+   - **画面の Recognition / Generation が「Gemini (paid)」になっていないか、最初に必ず見る**（5章「バックエンドの選択」）。ログの起動行の `Generation backend: local` は既定値で、画面の選択を表さない。
 3. ユーザーが止めたものは、ユーザーが再開を言うまで動かさない。
 
 ### サーバー操作
@@ -101,7 +105,7 @@
     開始時刻が「いま」であること。3000 と 3443 は同じ PID。
 - **止める**: `scripts/stop-server.ps1`、またはポート 3000 の PID を停止。ComfyUI は :8001 の PID。
 - **起動後の確認**: (1) MAIN が開く。(2) `GET /api/td-control/state`（ヘッダー `X-Control-Request: 1` が必要）が返る。(3) MAIN の INPUT にカメラ映像、Ollama が緑。(4) 画面 screen-1〜4（`/control/screen/screen-N`）が開き、フェードで画像が出る。(5) `logs/server.log` 末尾に `[capture] completed` が出る。
-- テスト: `npx tsc --noEmit -p .` と vitest。既知の失敗が2件ある（SSE heartbeat は並列時のみ落ちることがある）。
+- テスト: `npx tsc --noEmit -p .` と、テストファイルごとの `npx tsx --test <file>`。**テストは `node:test` で書かれていて、vitest 用ではない**（`npx vitest run` は全ファイル「No test suite found」と表示するが、読み込みの途中で TAP の結果を出す。数えるなら `grep -c '^ *not ok'`）。`package.json` に test の script はない。vitest でまとめて走らせると見かけの失敗が出る（2026-11-06 に「4件が今日の変更で落ちた」と誤報した。tsx で1本ずつ走らせると合格）。2026-11-06 17:45 時点で本当に落ちているのは services/sceneParams.test.ts の2件だけ（HEAD でも失敗、前から）。
 
 ---
 
@@ -138,6 +142,13 @@ Mapping と History はこの形のパス（末尾スラッシュあり）。リ
 
 ## 5. 生成パイプライン
 
+### バックエンドの選択（Local / Gemini）
+- 認識（VLM）と画像生成は、MAIN の左下 **Recognition / Generation** の2つのプルダウンで、それぞれ `Local` か `Gemini (paid)` を選ぶ。保存先は state の `settings.vlmBackend` / `settings.imageBackend`。
+- **起動時の既定は `.env.local` の `GENERATION_BACKEND`（local）**。サーバー起動ログの `Generation backend: local` はこの既定値で、画面の選択とは別物。実際にどちらで動いたかは、生成ごとの `generate: backends: vlm=… image=…` 行と、`[usage] … gemini-…` 行（課金の記録）で見る。アーカイブの `README` にも `バックエンド:` と書かれる。
+- 状態の確認: `GET /api/td-control/state`（`X-Control-Request: 1`）の `settings.vlmBackend / imageBackend`、`cost.todayJpy / todayCalls`。
+- **検査（`combinedInspection.ts`）は Gemini を選んでいても Ollama（ローカル）で動いているように見える**（Gemini の `[usage]` に検査分がないため。接続先のコードまでは追っていない）。
+- Gemini 選択時の費用の目安（2026-11-06 の実測）: 人がいるフレームの1回（A・B・C）で約17円（認識・計画 約5円 + 画像2枚 約12円）。無人の部屋で NOW のコピーが出る回は、画像生成がないので約9円（認識・計画のみ。計画をやり直した回）。
+
 1回のキャプチャ（NOW 写真）から A・B（未来）と C（過去）を作る。既定は A=+30秒 / B=+30秒 / C=-30秒。1回で約50〜80秒。
 
 1. **describePeople**（Ollama、毎回）: NOW の人・持ち物・位置・向きを JSON にする。
@@ -149,8 +160,11 @@ Mapping と History はこの形のパス（末尾スラッシュあり）。リ
    - **遠い人・端の人・後ろ向きの人には顔参照画像を付けない。**
 5. **turbo ComfyUI :8001** で生成（qwen_image_2.1_turbo_int8、8 steps、cfg 1）。cfg 1 なのでネガティブプロンプトは効かない。
 6. **検査**（`combinedInspection.ts`、VLM 1回 + CPU）:
-   - 人数、`face-on-back`（背中向きの人に顔が出た: YuNet）、body coherence（VLM）、`person_moved` / `person_too_large`、物の重複数、`framing_drift`（構図ずれ: `scripts/frame-align.py`、ORB、CPU）。
-   - **`action_not_shown`（動作が見えない）は警告だけ**で落とさない。以前は58〜83%が誤判定で却下していた。持ち物の欠落（missing belongings）も警告。
+   - 人数、`face-on-back`（背中向きの人に顔が出た: YuNet）、body coherence（VLM）、`person_moved` / `person_too_large` / **`person_resized`**（人の大きさが NOW と違う。顔の高さ、取れなければ枠で比べる。60秒以内 0.85〜1.15、5分以内 0.75〜1.33、それより古いと 0.55〜1.6）、**`held_object_mismatch`**（持ち物の動作と絵の不一致。下記）、物の重複数、`framing_drift`（構図ずれ: `scripts/frame-align.py`、ORB、CPU）。
+   - **NOW を編集していないコピーは検査を全部省略する**（`無人の部屋: 編集なし（検査を省略）`）。
+   - `framing_drift` は、きれいな相似変換のずれなら**先に元の写真の構図へ補正**（`--realign`、ノート `構図のずれを元の写真に合わせて補正`）してから、厳しい閾値（scale 0.06 / ずれ 0.04 / 回転 2度）で判定する。
+   - **`held_object_mismatch`**: 持っていた物を「置く」計画なのに絵ではまだ持っている、など。既定は再試行しない。場面にオペレーターの指示があるときだけ1回再試行。それ以外は、字幕を観察した状態に書き換えて出す（ノート `動作と絵が一致しないため字幕を観察に合わせた`）。
+   - **`action_not_shown`（動作が見えない）は警告だけ**で落とさない（仕様）。以前は58〜83%が誤判定で却下していた。持ち物の欠落（missing belongings）も警告。
 7. 落ちたら**1回だけ再試行** → だめなら「安全な動作」で再生成 → それもだめなら **NOW のコピー**を出す。
 8. 保存: `generations/<日付>/<id>/`（`prompts.json` に全プロンプト・検査・skip 理由、`README` に字幕）。画面へはブラウザの出力ソース経由で配信。
 
@@ -164,7 +178,7 @@ Mapping と History はこの形のパス（末尾スラッシュあり）。リ
 - 絡まった腕（腕が組み合わさる）は検査をすり抜ける。
 - 姿勢推定（YOLO pose など）で腕の検査を試したが、精度が足りず**不採用**。
 - Tone を 1 にしても、画像の変化はまだ期待より小さい。
-- 無人の部屋では A・B・C の動作文がほぼ同じになる。
+- （11-06 に対処済み）無人の部屋の A・B・C は別々の小さな変化になる（最大1場面だけ NOW のコピー）。
 - 動作のバリエーションが少ない（同じ「ボトルを胸に」「前に傾く」が繰り返される）。
 
 ---
@@ -177,7 +191,7 @@ MAIN の INPUT で選ぶ。選択の履歴は `logs/server.log` に出る。
 
 | 入力 | 内容 |
 |---|---|
-| **TSC-001 / 002 / 003** | ノートが再生するテストセット（録画した部屋の連続フレーム）。生成は `test` 扱い。TSC-001 は後半に2人映る |
+| **TSC-001 / 002 / 003** | ノートが再生するテストセット（録画した部屋の連続フレーム）。生成は `test` 扱い。TSC-001 は後半に2人映る。**TSC-003 は F001〜F013 の13フレームをループ再生する。人が映るのは F001・F002・F003・F008 だけ**で、残り（F004〜F007、F009〜F013）は無人の部屋（過去ログの人検出の集計）。無人の画面が出ていても故障ではない（ユーザーは「無人が多いセットは使わない」と言った。ノート側にセットの作り直しを依頼済み、未完）。再生位置は state の `replay.currentFrameId` |
 | **cycle** | 上のセットを順に回す |
 | **camera**（ノートのカメラ） | ライブ。ブリッジ `:8767`。カメラ番号を MAIN で選べる。**2026-10-21 夜時点は GOPPA = index 1** |
 | **remote-device**（スマホ） | 公開ゲートの `/capture/?token=...` から送る |
@@ -236,17 +250,28 @@ MAIN の INPUT で選ぶ。選択の履歴は `logs/server.log` に出る。
 - ライブ MJPEG プレビュー（1秒ポーリングをやめた）、出力を `screen-N` の1系統に統一、外部 CSV 提出、リモートデバイスのロック（1台のみ・30秒 stale・赤い通知）。
 - 起動アイコン、ログオン自動起動、ロゴ（`docs/brand/`）。
 
-### 残っている課題
-1. 無人の部屋で A・B・C のテキストが同一になる（動作の選び方を分ける）。
-2. Tone 1 でも画像の変化が小さい。
-3. tailnet 経由の画面で応答が遅い件を調査中。原因はまだ特定していない。
-4. 物の重複検査が実際に効いているか（見逃していないか）。
-5. 参照画像に「後ろ姿のフレーム」を優先して使う仕組み。
-6. 再生（replay）からカメラに切り替えたときの直近人物の動作確認（未検証）。
-7. 動作のバリエーションが少ない。
-8. `framing_drift` が B で多く skip される（小さな正常な変化まで落としている可能性）。
+### 直したもの（2026-11-06）
+詳細は10章の変更記録と `HANDOVER-DETAIL.md` の11章。
+- 旧課題9（無人の NOW コピーが毎回却下される）: 編集なしの NOW は検査を省略。
+- 構図ずれの自動補正、`person_resized` 検査、近接撮影のときのプロンプト文。
+- `held_object_mismatch`、計画と字幕の改善（動作21種、繰り返し禁止、日本語の整形）。
+- MAIN のライブプレビュー監視、指示欄の自動保存、橋渡しの再試行。
 
-QA の詳細は `speculative-memory_data\experiments\qa-watch-2026-10-21.md`。
+1. **QA 第5ラウンドの結果待ち**（`experiments/qa-watch-2026-11-06.md` の round 5。16:03 時点では、人が NOW より約0.85〜0.9 に小さく描かれる例と、チン・ハンド系の繰り返しが B に残る、とある）。
+2. **`person_resized` の抜け**: 背中向きで下端に切れた人、約10%小さい例は拾えない。
+3. **日本語の字幕の最後の手段（テンプレート）が未作成**。今は直しても壊れていれば1回だけ再翻訳する。
+4. `action_not_shown` は警告だけ（仕様。誤判定が多いため）。
+5. ノートの**テストセットの作り直し**（人が映るフレーム中心。ノートが落ちていて未着手）。
+6. **tailnet 経由の画面の遅さ**: サーバー側で直したはずだが、16:03 JST にも `/api/browser-outputs/screen-5/6` が約5秒かかる記録（`logs/slow-requests.jsonl`）があり、**直ったとは確認できていない**。5分おきに同じ形で出る。
+7. Tone 1 でも画像の変化が小さい（旧課題2）。物の重複検査が効いているか（旧4）。後ろ姿を参照に優先する仕組み（旧5）。再生からカメラへの切り替えの直近人物（旧6）。
+8. 仕様メモ: 人を指す追記プロンプトは無人フレームでは無視される。試すなら人が映るフレームで。Gemini で人が映るフレームを作ったときの却下の出方は未確認。
+
+### シナリオの参照画像について（ユーザーの質問への調査結果）
+- シナリオ CSV の `image` 行（PNG を A/B/C の場面に重ねる。`source_rect` / `target_rect` / `fit` / `opacity` / `feather_px` / `instruction` の列つき）と、`person_refs` / `person_refs_once`（直近にキャプチャした人物の UUID を最大15個。外部の画像は使えない）が、いまある参照画像の仕組み。書式は SCENARIO-AUTHORING-GUIDE の `image` 行と `person_refs` 行。
+- 「この画像を見て、こんな雰囲気で」という渡し方（スタイル参照）のコマンドは無い。必要なら新しいコマンドとして追加を提案する。
+- コードを読んだだけで、`image` 行が実際にどう見えるかは動かして確認していない。人が写った画像を貼ると、人物ルール（見知らぬ人を作らない）と衝突する。人が写った画像はデータフォルダに置き、リポジトリに入れない。
+
+QA の詳細は `speculative-memory_data\experiments\qa-watch-2026-10-21.md` と `qa-watch-2026-11-06.md`。
 
 ---
 
@@ -270,16 +295,106 @@ QA の詳細は `speculative-memory_data\experiments\qa-watch-2026-10-21.md`。
 
 ---
 
-## 10. 直近の状態（引き継ぎ時点: 2026-10-21 19:59 JST ごろ）
+## 10. 直近の状態（2026-11-06 16:30 ごろ）
 
-- ブランチ: `feat/coherent-prompts-2026-10-21`。最新コミット `9eab0f7`（Empty-room handling, person position checks, live MJPEG preview, external CSV submission, remote-device lock）。
-- **未コミットの変更: 50ファイル**（`git status --short`）。`server.ts`、`server/generation/*`、`scripts/operator-scenario/*` など。コミットはユーザーの許可を得てから。
-- サーバー: Node :3000 と公開ゲート :3443 は同じ PID **35620**、開始 2026-10-21 19:48:58。ComfyUI :8001 は PID 15156、開始 2026-10-20 15:25。Ollama はノート側が本番の呼び出し先。
-- 生成: 実行中（mode chain、interval 70、phase generating）。
-- シナリオ: **SCN-DEFAULT** を Play 中（600秒周期の約559秒時点、`ownsLayout: true`）。ライブラリに SCN-SIMPLE-001、SCN-MAPPING-001/002、SCN-SETTINGS-002、SCN-TEST-NOGEN-001、SCN-IMAGE-001 など。
-- 入力: ノートのカメラ（index 1）。リモートデバイスの保持者がいて、フレームは fresh（3秒前）。`pendingInput` は無し。
-- 設定: Presence 0.73（全体）、B は 0.28、C は 0.39。Tone は全体 0.65、A=1、B=0。EMPTY-ROOM PERSON 0.14。
-- 次にやること候補: 8章の残課題。特に 1（同一テキスト）と 2（Tone 1 の効き）。QA ループを回しながら進める。
+### 変更記録
+
+#### 2026-11-21（21:30〜21:50、未コミット）時間距離の上限を ±600 秒から ±86400 秒へ
+- 症状: MAIN で T DISTANCE を 3600 にしても、生成は +10m / −10m で走り、FUTURE CONE も ±10 min だった（`services/sceneParams.ts` の `SCENE_DISTANCE_MAX_SEC = 600` が生成直前に黙って丸めていた。MAIN・operatorState・CSV は ±3600 を受け付けていたので画面だけ 3600 に見えた）。
+- 対応: 上限を全経路で **±86400 秒（24 時間）** に統一（`services/sceneParams.ts`、`server/operatorState.ts`、`server/operatorScenarioSettings.ts`、MAIN の入力欄、`scenario_csv.py` / `scenario_engine.py`、Scenario Guide、HANDOVER-DETAIL）。超えた値は ±86400 に丸める。
+- 時間の表記に「時間」を追加（`1 hour 30 minutes` / `1時間30分` / `+1h30m`、コーン目盛 `±1 h`）。3600 秒以上でも計画プロンプトの最後の帯（very long time）がそのまま効く。
+- 確認: 21:45:17 の生成が `distances=[+1h, +1h, -1h]`、プロンプト「1時間後、」「1 hour later,」、MAIN のコーンが −1 h〜+1 h。
+- テスト: `services/sceneParams.test.ts` の 2 件（G-01・background clause）は HEAD でも落ちる以前からのもの。ほかは合格。
+
+#### 2026-11-22（19:00〜19:30、未コミット）ComfyUI の固まりを自動再起動が拾えていなかった
+- 症状: ComfyUI :8001 が 06:23 を最後に 1 枚も完成せず（GPU 使用率 1 %、ジョブ 1 件を抱えたまま）、以降 125 回の生成がすべて「Turbo generation timeout」。Auto·Continuous のまま 12 時間、画面には古い画像が残り続けた。19:06 に `scripts/restart-comfyui.ps1` で復旧（110 秒で応答、直後の生成は 59 秒で完了）。
+- 原因: 今の生成経路 `server/generation/turboCandidate.ts` はタイムアウトを自前で投げていて、連続タイムアウトで再起動する監視 `comfyWatchdog`（`noteTimeout` / `noteSuccess`）に一度も通知していなかった（旧経路 `comfyClient.ts` だけが通知していた）。ポート監視の方（`server/comfyWatchdog.ts`）はプロセスが生きている限り「正常」と見る。
+- 対応: turbo 経路でもタイムアウトを `noteTimeout`、完了を `noteSuccess` で通知（既定 2 回連続で `restart-comfyui.ps1`、再起動中は次の生成を待たせる）。テストは注入した偽の監視で確認（`turboCandidate.test.ts` 末尾）。
+- ついでに README の時間表記に「時間」を追加（`generationArchive.ts`: 「24時間先の未来」「1 hour 30 minutes into the future」）。
+
+#### 2026-11-12（17:40〜18:40、未コミット）崩壊画像の QA と安定化
+- QA（`speculative-memory_data\experiments\qa-watch-2026-11-12.md`）: 公開 104 枚中 20 枚が破綻（物の複製 6、NOW にいない人 3、構図ずれ 3、体・T ポーズ 4 など）。速度・停止の調査は `stability-2026-11-12.md`（遅さの主因はノートの Ollama の混雑。ComfyUI は 1 枚 5〜9 秒で一定）。
+- **`added_person`（新、決定的）**: CPU 人検出で出力の人数が NOW より多く（＋場面が足してよい人数）、NOW の人と重ならない人の枠の中が NOW から大きく変わっている（灰色の平均差 ≥ 38）なら `wrong_person` で却下。`light-detector.py` が参照画像つきで `unmatched` を返す、`lightPeopleDetector.ts` `addedPersonVerdict`。11-11/12 の 247 枚で較正: 本物の追加・分裂 4 件をすべて検出、誤検出 2 件。VLM の人数テスト（11-08 に切った）は切ったまま。
+- 構図の拡大縮小の許容 0.06 → **0.04**（ずれは 0.20 のまま）。
+- T ポーズ（両腕を真横）を `IMPLAUSIBLE` に追加、`stretch` の型を日常的な伸びに変更（`toneEnforce.ts`）。計画のプロンプトに「手の届く物だけ扱う」（`vlmClient.ts`、奥の机のルービックキューブが手に複製された件）。
+- **ComfyUI の見張り**（`server/comfyWatchdog.ts`）: Node が 30 秒ごとに :8001 を見て、3 回続けて応答がなければ `scripts/start-comfy8001.ps1` を起動（5 分に 1 回まで）。`start-comfy8001.ps1` は Win32_Process.Create で起動するので ComfyUI は Node の子にならない（`stop-server.ps1` の taskkill /T で巻き添えにならない）。18:32 に実際に ComfyUI を止めて、約 2 分で自動復帰することを確認（その間の撮影 2 回は失敗）。`restart-comfyui.ps1`（詰まったときの再起動）は :8000 の Comfy Desktop を起動していたので :8001 に直した。
+- 11-12 05:29〜05:32 に Windows Update で再起動し、15:19 にログオンするまで全部止まっていた（タスクはログオン時のみ）。ログオンなしで動かすにはパスワードを保存したタスクか自動ログオンが要る（未対応、ユーザー判断）。
+
+#### 2026-11-06（21:00〜21:50、未コミット）シナリオの `wait` 行と Stream Deck
+- CSV `N,wait,,"ラベル"` / `"ラベル|秒"`: その秒でシナリオの時計が止まり（状態 waiting）、NEXT かタイムアウトで次の区間へ。NEXT は生成中は拒否（タイムアウトは生成中でも進む）。Preview でも止まる。待機中は scenario の timer/chain 自動撮影なし。チェッカー `scenario_csv.py` / `scenario_engine.py`（`test_wait.py`）、時計 `operatorScenario.ts`（`next()`、segment n/m）、`nativeOperator.ts`（`scenarioNext` / `streamDeckStatus`、MAIN の action `scenario.next`）。ガイド v1.3（例 (e)）。
+- Stream Deck（ノートに有線、Elgato アプリ＋ Marketplace の HTTP プラグイン）: `GET /api/streamdeck/status`（`ready` = 待機中かつ生成なし、`text` = WAIT n/m / GEN / RUN Ns / PAUSE / IDLE）と `POST /api/streamdeck/next`（`server/streamDeck.ts`）。ヘッダー `X-Streamdeck-Token` = `.env.local` の `STREAMDECK_TOKEN`（21:45 に乱数で追加。Claude とは無関係の合言葉）。URL のクエリは受けない。送信元はループバック / Tailscale のみ。公開ゲートは通さない。同じ NEXT の 800ms 以内の連打は拒否。ノート側の設定手順 `docs/STREAMDECK.md`（ノートでは未設定）。
+- MAIN: シナリオ欄に `WAITING · ラベル · n/m` と **Next ▶**（待機中だけ押せる。待機中は Pause を無効）。
+- 21:46 に safe-restart（PID 33168）。本物で確認: `emergent-2:3000` 経由で 合言葉なし/違い→401、待機前の NEXT→409、5秒で WAIT 1/3（ready）→ NEXT 200 → 即連打 409 → 12秒で WAIT 2/3 → 10秒のタイムアウトで進行 → 20秒で終了（生成は止まったまま）。MAIN の Next ▶ でも進むことを画面で確認。テスト用の `SCN-WAITTEST`（生成なし、20秒）をシナリオ一覧に残した（ノートの設定確認に使える）。
+- 既知: 待機中に MAIN で生成を Pause すると、NEXT 後もその停止が残る。node-proxy.test.mjs のガイド版数は `docs/versions.json` から読むよう変更。
+
+#### 2026-11-06（19:00〜20:00、未コミット）参照画像の切り抜き（REFERENCE CUTOUT）
+- ユーザーの依頼: 2台目のカメラ（ノートの**内蔵カメラ**。USB カメラと同時に使える）から場面を取り、ペンで丸く囲んだ対象を切り抜いて参照させたい。シナリオ CSV で指定の秒に入れたい。
+- MAIN 上のバー **Cutout** → ダイアログ（`server/tdControl/cutout.mjs`、計算は `cutout-geometry.mjs`）。取り込み元: Laptop camera 0〜3 / Phone（選んでいなくても最新の1枚）/ Current input。Grab → ペンで囲む → 名前を付けて Save。囲んだ内側だけ残し外は灰色の PNG を、「+ Person image」と同じ置き場（データフォルダの `browser-output-assets/`）に保存。保存時に A/B/C の Continuous / One shot に直接足すこともできる。サーバー側は `POST /api/td-control/reference-frame`（`nativeOperator.ts` `referenceFrame`）。
+- CSV: `ref_image,<A|B|C>,<名前|名前…>`（空で解除）と `ref_image_once`。名前は**その行が実行されたときに**引く（同じ名前は新しいほうが勝つ。`server/referenceNames.ts`）ので、Load の後に切り抜いてもよい。未保存の名前は Load で警告、実行時はその行だけ失敗。中身は既存の person_refs と同じ経路。ガイド3章に追記。
+- 使える名前の一覧: Cutout の窓の下の **SAVED REFERENCES**（`GET /api/td-control/reference-names`、`referenceNames.ts` `referenceNameList`）。名前探しと同じ規則で、新しい順、同じ名前は1行（「N saved, newest used」）。取り込んだ画像（+ Person image、Mapping の Import）も名前として使えるので一緒に出る。60文字を超える名前は CSV で書けないので出さない。各行に Copy name / Add（選んだ場面に足す）。20:09 に safe-restart（PID 15452）して画面で確認。Mapping の Images を「Imported」に絞っても見えるが、そちらは並び順が登録順ではない。
+- **ファイル指定**（20:15〜、ユーザー「CSV にファイルパスを指定できればよくない」）: `ref_image` の各項目が `.png/.jpg/.jpeg` で終われば **CSV と同じフォルダの画像ファイル**、拡張子なしなら保存名。絶対パス・`..` は不可（外部提出の CSV がメイン PC の任意のファイルを読めてしまうため。`image` 行と同じ規則）。ファイルは Load のときに置き場へ登録（`nativeOperator.ts` loadFile → `registerReferenceImage`）。同じ中身・同じファイル名なら前の登録を使う（`browserOutputAssets.ts` `importImage({reuse})`、登録に sha256 を保存。11-06 以前の行には無い）。登録に失敗したら その行の FORMAT ERROR。Import と /submit/ は JPEG も受け付ける（JPEG は ref_image 用。image 行は PNG のまま）。保存名は拡張子を持たない（`.jpg` の取り込みも名前では拡張子を外す）。画像ファイル名は日本語も可（Import・/submit/ とも。NFC にそろえる。CSV のファイル名は従来どおり英数字）。20:23 に safe-restart（PID 13244）後、本物で確認: `テスト椅子.png` つき CSV（REFTEST-FILE）を Import → Load で登録（テスト椅子 3→4件）→ もう一度 Load で同じ登録を再利用（4件のまま）→ SCN-001 を読み込み直して元に戻した。確認用の REFTEST-FILE がシナリオ一覧に、テスト椅子4件が画像の置き場に残っている。
+- **シナリオガイド v1.2**（20:30、`docs/versions.json` も 1.2）: ref_image の説明（3・4・5章）、例 (d)、エラー文、納品（JPEG・日本語ファイル名）、システムプロンプトに人物ルール。4つの例はすべてチェッカー合格。ガイド画面の表で `\|` が列の区切りに化けていた不具合（v1.1 の layout 行から）を `guide-render.mjs` で直し、`guide-render.test.mjs` を追加。20:31 に safe-restart（PID 15928）、画面で確認。
+- **ノートの内蔵カメラはノート側の作業待ち**: ブリッジ `native_input.py` に `GET /api/input/aux-frame?cameraIndex=N` が必要（仕様 `docs/LAPTOP-AUX-CAMERA.md`）。いまは MAIN で「The laptop bridge does not provide a second camera yet」と出る（19:53 に確認）。
+- 物（人以外）の参照は未対応。参照画像の経路は人専用で、人が写っていない切り抜きは生成前に落ちる。
+- 19:52 に safe-restart（PID 45424）。Current input からの取り込み・囲み・保存・名前での参照を画面と実データで確認。確認用に保存した「テスト椅子」が画像の置き場に残っている（消すならユーザーに確認）。
+
+#### 2026-11-06（17:15〜17:45、未コミット）
+- **字幕と画像が食い違う**（17:17:54 C「後ろを振り返る」なのに振り返っていない）: (1) 動作が描けたかの検査を、奥の背中向きの人ではなく**動作する人の向き**で判断（`fidelity.ts` `actionBackView`）、「turns back / around」を体の動作として検査対象に（`toneEnforce.ts`）。(2) 作り直しても描けなかったときは、公開画像から動作する人の様子を1文で書かせて字幕にする（`observedAction.ts`、MAIN ノート「字幕を画像の様子に合わせた」）。
+- **参照画像の人を足す B の構図がおかしい**（机の位置・手前に巨大に立つ）: 原因は3つ。(a) 英訳の「light blue」を照明語として `withoutLightingChanges`（`fidelity.ts`）が文ごと消し、動作が「Keep the scene exactly」になっていた → 服の色の light を除外。(b) 受け身「Xに〜される」の英訳で役割が逆 → 翻訳の指示に PASSIVE の規則（`vlmClient.ts` translateActionPhrase）。(c) **参照画像は別の部屋で撮った顔のアップだったのに、縦横比 16:9 だけで「同じカメラ」と判定**（`referencePlacement`）され、「写真で立っている場所に実寸で置け」と指示していた → 同じカメラ扱いの参照は**人物の周りだけ切り出し**（`sceneReferenceIntegration.ts` `referencePeopleCrop`、describe の head box が体の枠のこともあるので大きい枠は体として扱う）、見た目だけの参照として渡し、置き場所は動作（behind / from behind / beside …）で決める（`sceneReferenceCast.ts` `ACTION_PLACE_WORDS`、`ADDED_PERSON_FLOOR` = 床の上の空き場所、机や物と重ねない）。17:42:30 B で改善を確認（横・後ろから自然な大きさでのぞき込む）。`referencePlacement` の誤判定そのもの（縦横比だけ）は未修正。
+- **再起動スクリプト**: chain の撮影の合間は約1秒で、外から確かめてから起動すると間に合わない → `safe-restart.ps1 -WaitForGapSec 150`（スクリプト内で0.2秒ごとに合間を待つ）。
+- サブエージェント3つで調査中（17:44〜）: 人検出の「2人のはずが3人」の誤検出、生成の拡大（ズームイン）の原因、失敗しているテスト。
+
+#### 2026-11-06（16:30〜16:55、未コミット）
+- **構図補正の「謎の枠」**（画面に横線・縦線、人の頭が線で食い違う）: `frame-align.py --realign` が、ズームされた出力を戻したときの隙間を NOW で埋めていたのが原因。**NOW で埋めるのをやめた**（`fit_cover`: 出力だけで画面を覆える範囲で元の構図に近づける。残りのずれが許容範囲を超えたら補正せず、従来どおり framing_drift → 再生成 → NOW のコピー / skip）。`framingRealign.ts` にも `MAX_FILLED_FROM_SOURCE` の守り。今日の生の出力 44件で試算: 13件は継ぎ目なしで補正可、31件は補正なし（色合わせ＋広いぼかしで埋める案も試したが、端の人が半透明になるので不採用）。
+- **検査不合格の連続**: 16:10〜16:30 に入れた「抜けた人を元の場所で照合する」方式（regionPresence、テンプレートマッチ）は、VLM の番号が左右順と合わず主役を照合していたので**撤去**。代わりに `missedBackgroundPeople.ts`: 奥の小さな人（位置が background 等で、枠の高さが最大の人の 6 割以下、または画面の 1 割以下）は**いなくなっても却下しない**（通りがかりは 30 秒で立ち去ってよい。人を足す・二重に描くのは従来どおり却下）。主な人の数は VLM のリストと CPU の人検出の両方で確かめる。16:45 の版は基準（2 割以下）が厳しすぎて 16:45〜16:50 の全場面が不合格になった → 16:50 に直して反映、以後は通っている（16:51・16:52 の A「片手を振る」、C「寝てる」を目で確認）。
+- **「片手を振る」**: 辞書（`sceneExtras.ts` の `WAVE_EN`）。「片手／右手／左手を（左右に）振る」→ 手を開いて手のひらを前、肩の横で手首を軸に左右に振る。以前は辞書に当たらず AI 訳が `wavers one hand` になっていた。
+- **指示なしの場面は History から次の行動を予測**（ユーザーの依頼、17:0x に反映）。`server/generation/historyIntent.ts`: 指示のない未来の場面（A/B）で人が映り History があるとき、ローカル Ollama に1回（約8秒、課金なし）、History＋NOW の人物＋物＋場面ごとの時間と Tone を渡し、目的（英語と日本語）と場面ごとの詳しい動作（どの手で何を、両手の最終位置、姿勢、頭と視線）と短い字幕文を返させる。新しい人・芝居がかった動き・NOW に写っていない物（`inventsObject`）・後ろ向きの人の顔の語は弾く。`vlmClient.ts` の `applyHistoryIntents` が計画の文を置き換え（オペレーターの指示が優先）、動作の系統の使い回し・Tone の書き直し・ほぼ同じ計画の書き直しから除外（`server.ts` の `intentAt`）。後ろ姿の安全な置き換え（`backViewForbiddenHit`）は残る。MAIN のノート「History から予測した目的: …」、ログ `[intent]`、アーカイブ `guard.historyIntent`。過去の場面（C）は従来どおり。
+- **位置ずれだけなら却下しない**（17:0x、ユーザーが 16:51〜16:58 の却下画像を全部見て「拡大されているやつ以外は変に見えなかった」）: `FRAMING_LIMITS.shift` 0.04 → **0.20**。拡大縮小 0.06・回転 2° はそのまま（拡大は却下）。person_resized（顔の拡大）も却下のまま。
+- **OUTPUT の字幕に「参照画像の人」を出さない**（ユーザー: 「絶対載せないで。黒い服を着た女性とか参照画像の内容を文章にして」）: `server/generation/referencePersonText.ts`。参照画像の人物を読み取った直後に、場面の指示文の「参照画像の人／人物／女性…」を、その場面の参照画像の人物の説明（服と髪の辞書、なければローカル AI で短く訳す、だめなら「もう一人の人物」）に置き換える。字幕・英訳・計画すべてが置き換え後の文を使う。性別は読み取り結果に無いので書かない。
+- 進め方: ユーザーは却下された画像を自分で確認したい。**却下画像は NOW と一緒にチャットへ送る**（SendUserFile。データフォルダの `generations/rejected/<撮影ID>/`）。
+
+#### 2026-11-06（16:10〜16:30、未コミット）
+- **ユーザーの指摘「パワーナップの追加指示が無視された」**を調べて直した。
+  - 経緯: C のワンショット指示「アイマスクをして、椅子に体を預けてパワーナップ中」は、16:12:18 の撮影が始まった後に保存されたので、その回には入らず、次の 16:13:41 の回に入った（`[extras]` に `gen_c` が出る）。16:13:41 の C は2枚ともアイマスクと仮眠が正しく描けていた（目で確認）が、**検査の VLM が小さな奥の2人をリストに入れず**、「3人のはずが1人」として2回とも却下 → C は skip（前の画像のまま）。しかもワンショットは使い切られて消えた。
+  - 直したこと: `server/generation/regionPresence.ts`（新）、`scripts/region-match.py`（新）、`combinedInspection.ts` の `confirmMissedPeople`。**VLM の人物リストが元の人数より少なく、ほかに問題がない（二重・-1・範囲外がない）ときだけ**、抜けた人を元画像の `headBox` の場所で OpenCV のテンプレートマッチで探す。全員が 0.85 以上で同じ場所にいれば合格にする。理由文は `Every original person appears once (the inspection did not list source 1, 2; still at the same place (region match 0.99, 1.00, min 0.85))`。後ろ姿の場面（元画像と構図の基準が別）、1人の場面、照合が使えないときは、これまでどおり却下する。
+  - 較正（同じカメラ、実画像）: 奥の人がいる 0.98〜0.997（描き直された頭は 0.72 → 安全側で却下のまま）、その場所に人がいないフレーム 0.37〜0.72。1回の照合は約0.2秒。テスト `server/generation/regionPresence.test.ts`（5件合格）。
+  - 反映: 16:21:59 に safe-restart（PID 26260、停止6秒）。再起動後の 16:25:44・16:27:01 の C は、ユーザーが常時指示に変えた「目をつぶって寝てる」どおりに保存された（目で確認）。ただしこの2回は部屋に2人で、検査が人を数え落とさなかったため、新しい判定はまだ本番で作動していない。作動すると `prompts.json` の peopleIntegrity の理由に `did not list source` が出る。
+- `person_resized` の上限は、16:06 に 60秒以内 **0.9〜1.1** に厳しくなっている（下の行の 0.85〜1.15 は古い値）。
+
+#### 2026-11-06（14:45〜16:10、未コミット。コミットはユーザーの許可を得てから）
+- **旧課題9を直した**: NOW と同じバイト列、または `noEdit` の画像は検査を全部省略（`peopleIntegrity.ts` `sameImageBytes`、`orchestrator.ts` `ImageTrace.noEdit`、`combinedInspection.ts` の `expected===0` ガード）。ノート `無人の部屋: 編集なし（検査を省略）`。
+- **構図ずれ（`framing_drift`）**: 分析 `experiments/framing-drift-2026-11-06/report.md`（見た10枚で誤判定 0/10）。きれいな相似変換のずれは先に補正する（`scripts/frame-align.py --realign`、`server/frameAlign.ts`、`server/generation/framingRealign.ts`、ノート `構図のずれを元の写真に合わせて補正`）。補正したので閾値は厳しい値（0.06 / 0.04 / 2度）に戻した。Tone < 0.15 の場面は最初のずれで NOW を出す。
+- **`person_resized`（新）**: `personFrame.ts`。顔の高さ（YuNet）、なければ枠で比べる。60秒以内 0.85〜1.15 / ずれ15%、60秒〜5分 0.75〜1.33 / 20%、それより古い 0.55〜1.6。再試行の文 `Keep the person exactly the same size and position…`。頭の枠が35%を超える近接撮影では、プロンプトに「構図を変えない」文を足す（`editPrompt.ts`）。
+- **`held_object_mismatch`**（`generation/heldObject.ts`）: 既定は再試行なし。場面にオペレーターの指示があるときだけ1回。それ以外は字幕を観察に合わせて出し、警告ノート `動作と絵が一致しないため字幕を観察に合わせた`。
+- **計画と字幕**（`vlmClient.ts`、`toneEnforce.ts`、`emptyRoomDecision.ts`）: 無人の部屋は A/B/C が別々（小さな変化のプール、NOW のコピーは最大1場面）。動作は21の系統、場面ごとに直近8回の撮影は同じ系統を禁止、「繰り返さない」リストは15件。変化なしの計画、NOW で既に起きている動作は却下。向きは場面の証拠で補正。物を持って両手の動作 → 「X を置いてから…」。Tone の代替は文全体を系統の動作に置き換え、ノートに系統名。字幕の整形（常体、時間表現は1つ、男性/女性、人物、頭をかく、`的同时`→`と同時に`、`て。`終わり禁止、悪い日本語は1回だけ再翻訳）。「椅子を転がす」「あごに手」は提案しない。
+- **History 欄**: すべてのライブ入力で、サーバーが自分の記録から日本語で作る（`nativeOperator.ts` の runtime）。
+- **MAIN**: ライブプレビューの監視（黒・固まり → 静止画 → 再接続、429 はノート）、指示欄は常にフォーカスを外したとき自動保存（「saved」表示）、参照画像の注記 `no reference image`（`instructionCaptions.ts`）。
+- **ブリッジ**: `operatorInput.ts` の GET は15秒 + 1回再試行、古いフレームのエラーに名前、録画失敗のログは60秒に1回（`nativeOperator.ts`）、capture の NOW 取得に再試行を追加。
+- 別セッションの未コミット変更（ノイズ、LAN ピア、服の位置合わせ、字幕の場所の語、シナリオの指示行 → MAIN 欄）も作業ツリーにあり、確認済み（問題なし）。
+
+#### 2026-11-06 午前〜14:45（前の記録）
+- ユーザーの質問に答えた（シナリオの参照画像、バックエンドの確認方法 → 5章）。旧課題9を確認し、Gemini のまま Generate を1回押した（F011、約9円）。
+
+### 設定とサーバー（これを最初に確認する）
+- ブランチ: `feat/coherent-prompts-2026-10-21`。最新コミット `1d4de7a`。**未コミット: 変更48ファイル + 未追跡12**（`git status --short` で60行。`docs/HANDOVER-DETAIL.md`、`scale`（0バイトの空ファイル。15:43 に誤って作られたらしい。コミットしない）、`framingRealign.ts`、`heldObject.ts`、`lanPeer.mjs`、`noise.mjs` など）。**コミットも push もユーザーが決める。**
+- サーバー: Node :3000 と公開ゲート :3443 は同じ PID **51796**、開始 2026-11-06 17:40:41（確認時刻 17:40）。再起動は `powershell -File scriptssafe-restart.ps1 -WaitForGapSec 150`。今日の再起動は 05:19、15:04、15:26、15:28、15:37、15:53、15:58、16:02、16:08、16:21、16:45、16:50、17:07、17:13。17:13 までに直したコードはすべて入っている。
+- **17:07〜17:12 にサーバーが2つ動いた**: 17:07 の再起動で新しいサーバーの応答が約100秒遅れ、`safe-restart.ps1` が「30秒で応答なし → もう1つ起動」した。:3000 と :3443 が別のプロセスになり、撮影が2本同時に走った（`camera-1793952535770` と `…535790`、20ms 差）。重複側（PID 32836）を taskkill で止め、`safe-restart.ps1` を直した（起動したプロセスが生きている間は最大150秒待つ。死んだときだけ1回起動し直す）。17:13 の再起動は6秒で戻り、2つのポートとも PID 24872。**再起動後は必ず「:3000 と :3443 が同じ PID か」と `server-bootstrap` の node が1つだけかを見る。**
+- ガイドライン: `rulebook/USER_GUIDELINES.md` に今日のユーザー判断を G-28〜G-31 として追記（参照画像の人の書き方、片手を振る、指示なしは History から予測、位置ずれだけなら却下しない）。chain では撮影の合間が数秒なので、`/api/capture/status` が空いた瞬間に safe-restart を呼ぶループで再起動している。ComfyUI :8001 は PID 15156、開始 2026-10-20 15:25。
+- **バックエンドは Recognition・Generation とも Local**（`settings.vlmBackend / imageBackend = local`）。今日は 14:57 まで Gemini (paid)、その後 Local。課金は今日 97.08円（45回）、通算 344.47円。
+- 自動生成は動いている（mode chain、interval 70、`submissionHold` なし）。確認時は生成中。Local なので課金は走らない。Gemini に変えるときは先に自動を止める（1章）。
+- 入力: **ノートのカメラ**（`input-selection.json` は camera、cameraIndex 0、14:57 保存。state の `cameraIndex` も 0。カメラ番号は MAIN で変わる）。TSC-003 の再生ではない。
+- シナリオ: **SCN-001**（11行、Loaded、再生していない、`ownsLayout:false`）。
+- 作業中の別セッション: 他のセッションが同じ作業ツリーを編集することがある。1つのファイルを2つのセッションで触らない（1章21）。
+
+### 次にやること
+- History 予測の見張り: 予測した動作が画像で描けているか、同じ目的ばかりにならないか。
+- 生成が拡大（ズームイン）して構図ずれで落ちる回が多い（16:5x〜17:0x の却下の大半）。生成側でズームを抑える手立て（プロンプト、入力の余白）を調べる。
+- テスト: services/sceneParams.test.ts の2件だけ失敗（前から）。16:10 に書いた「今日の変更で4件（rulebook / clockGate / backends / objectGuard）が落ちた」は vitest の見かけの失敗による誤りで、tsx では合格（17:45 にサブエージェントと私で確認）。personFrame.test.ts は 0.9 の下限に合わせて期待値を更新済み。
+- **ワンショット指示が、場面が skip されても消える**。今回のパワーナップのように、検査で落ちた回に使い切られて、二度と出ない。skip した場面のワンショットを1回だけ持ち越すかを、ユーザーと決める。
+- QA 第5ラウンドの結果を読む（8章の課題1、2）。
+- 字幕のテンプレート、`person_resized` の抜け、ノートのテストセットの作り直し（8章の課題2、3、5）。
+- tailnet の遅さを調べ直す（課題6）。
+- ログの読み方: `logs/server.log` は 42MB 以上あり、行頭に時刻がない行が多い。`grep -a` を使う。撮影IDの数字はエポックミリ秒。`[mapping] 2026-…Z` は UTC。`generate: backends:`、`[usage]`、`[capture] started/completed` で流れが追える。エラーは `logs/server.err.log` の `[integrity] rejected` 行。
 
 ---
 

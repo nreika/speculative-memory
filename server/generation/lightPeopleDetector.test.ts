@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {extraPeopleVerdict,classifySingleActorPartOverlap,classifySingleActorNearDuplicateOverlap,classifySingleActorCountAmbiguity} from './lightPeopleDetector';
+import {addedPersonVerdict,findNestedPartDetections,extraPeopleVerdict,classifySingleActorPartOverlap,classifySingleActorNearDuplicateOverlap,classifySingleActorCountAmbiguity} from './lightPeopleDetector';
 const detection=(count:number)=>({count,persons:[],inferenceMs:60,elapsedMs:70});
 test('independent count rejects two bodies even if VLM claims one',()=>{
  assert.equal(extraPeopleVerdict(detection(2),1)?.ok,false);
@@ -80,4 +80,37 @@ test('geometry cannot certify one person even for heavily overlapping two-person
 test('near-body finite inputs with overflowing derived metrics fail closed',()=>{
  const d={count:2,persons:[{score:.72,box:[0,0,1e200,1e200]},{score:.62,box:[0,0,9e199,1e200]}],inferenceMs:1,elapsedMs:2};
  assert.equal(classifySingleActorNearDuplicateOverlap(d,1,[{box:[0,0,1e200,1e200]}]),null);
+});
+
+// Numbers measured on rejected captures of 2026-11-06 (no images in the repo).
+const det=(persons:[number,number[]][])=>({count:persons.length,persons:persons.map(([score,box])=>({score,box})),inferenceMs:100,elapsedMs:110});
+test('nested weak upper-body boxes (real false rejections) are found',()=>{
+ for(const persons of [
+  [[.9857,[638,170,1085,654]],[.8324,[354,197,587,591]],[.7057,[375,196,586,416]]],
+  [[.9863,[569,152,1165,689]],[.863,[352,158,560,605]],[.5841,[335,146,530,401]]],
+  [[.9612,[348,152,557,590]],[.8549,[406,167,922,706]],[.5074,[326,163,541,404]]],
+  [[.951,[586,216,1133,661]],[.8783,[346,161,589,593]],[.6508,[410,170,594,368]]],
+  [[.9631,[359,162,585,603]],[.5249,[540,167,984,678]],[.5068,[393,165,568,364]]],
+  [[.9797,[886,192,1201,599]],[.8054,[430,174,670,661]],[.5622,[451,174,616,345]]],
+ ] as [number,number[]][][]){const d=det(persons);const n=findNestedPartDetections(d);assert.equal(n.length,1);assert.equal(n[0].index,2);assert.equal(d.count,3);}
+});
+test('a person drawn separately, a same-size duplicate or a confident box are not nested parts',()=>{
+ // real stranger case: side-by-side people, none nested
+ assert.equal(findNestedPartDetections(det([[.9854,[27,0,378,717]],[.9824,[662,295,1068,701]],[.6708,[409,314,585,507]]])).length,0);
+ // same-size duplicate of the front person
+ assert.equal(findNestedPartDetections(det([[.95,[600,160,1080,660]],[.6,[610,165,1075,655]]])).length,0);
+ // confident (>=.8) second box
+ assert.equal(findNestedPartDetections(det([[.98,[600,160,1080,660]],[.85,[700,170,900,400]]])).length,0);
+ // tall box (not an upper part)
+ assert.equal(findNestedPartDetections(det([[.98,[600,160,1080,660]],[.6,[700,170,900,620]]])).length,0);
+ assert.equal(findNestedPartDetections(detection(3)).length,0);
+});
+
+test('added_person: a new, strongly changed person box beyond the NOW count is rejected; furniture misfires and allowed people are not',()=>{
+ const det=(count:number,unmatched:{score:number;box:number[];diff:number}[])=>({count,persons:[],inferenceMs:1,elapsedMs:1,unmatched});
+ const v=addedPersonVerdict(det(2,[{score:.66,box:[611,16,951,318],diff:43.8}]),1,0);
+ assert.equal(v?.ok,false);assert.equal(v?.defect,'wrong_person');assert.match(String(v?.reason),/^added_person/);
+ assert.equal(addedPersonVerdict(det(2,[{score:.6,box:[1,1,50,50],diff:19.7}]),1,0),null);
+ assert.equal(addedPersonVerdict(det(2,[{score:.9,box:[1,1,50,50],diff:60}]),1,1),null);
+ assert.equal(addedPersonVerdict(det(1,[{score:.9,box:[1,1,50,50],diff:60}]),1,0),null);
 });

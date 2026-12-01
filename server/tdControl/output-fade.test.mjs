@@ -5,7 +5,7 @@ import {readFileSync} from 'node:fs';
 const source=readFileSync(new URL('./output.mjs',import.meta.url),'utf8').replace(/^import .*;\r?\n/gm,'').split('const api =')[0];
 function harness(view){
  const elements={},timers=[];
- const context=vm.createContext({document:{getElementById:id=>elements[id]??={style:{opacity:'1'},offsetWidth:1}},location:{pathname:'/control/screen/screen-7'},getComputedStyle:el=>({opacity:el.style.opacity}),setTimeout:(fn,ms)=>{timers.push({fn,ms});return timers.length;},clearTimeout:()=>{},timers,view});
+ const context=vm.createContext({document:{getElementById:id=>elements[id]??={style:{opacity:'1'},offsetWidth:1}},location:{pathname:'/control/screen/screen-7'},getComputedStyle:el=>({opacity:el.style.opacity}),setTimeout:(fn,ms)=>{timers.push({fn,ms});return timers.length;},clearTimeout:()=>{},createNoise:()=>({update(){},refresh(){}}),timers,view});
  vm.runInContext(source+`latest={view};visible={id:'image1',imageUrl:'/captures/one.png',captureId:'batch1'};effectMode='original';`,context);
  return {run:code=>vm.runInContext(code,context),timers,elements};
 }

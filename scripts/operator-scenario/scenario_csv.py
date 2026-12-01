@@ -8,14 +8,14 @@ import io
 import re
 from pathlib import Path
 
-from scenario_engine import validate, rectangle, number, reference_ids, CAPTION_CHANNELS
+from scenario_engine import validate, rectangle, number, reference_ids, reference_images, REFERENCE_FILE, CAPTION_CHANNELS
 
 COLUMNS = ('seconds','action','target','value','source_rect','target_rect','fit','opacity','feather_px','instruction')
 REQUIRED = COLUMNS[:4]
 SCENES = ('A','B','C')
 META = ('instructions','scenario','loop')
 OUTPUTS = {'output_source':'source','output_image':'contentId','output_visible':'visible','output_labels':'labels','output_subtitles':'subtitles','output_fade':'fadeMode','output_fade_sec':'fadeDurationMs','output_black_sec':'blackHoldMs','output_face_blur':'blurEnabled','output_blur_px':'blurStrength','output_delay_sec':'delaySec','output_scene':'scene'}
-ACTIONS = META+('end','layout','scene_mode','prompt','one_shot','clear_prompt','image','clear_image','mode','interval_sec','presence','tone','empty_person','distance','person_refs','person_refs_once','pause','resume','generate','note')
+ACTIONS = META+('end','layout','scene_mode','prompt','one_shot','clear_prompt','image','clear_image','mode','interval_sec','presence','tone','empty_person','distance','person_refs','person_refs_once','ref_image','ref_image_once','pause','resume','generate','wait','note')
 MAX_CUES = 1000
 MAX_IMAGE = 8*1024*1024
 MAX_IMAGES = 24*1024*1024
@@ -45,7 +45,7 @@ def rect(text, label):
     except (ValueError, TypeError):
         raise FormatIssue(label + ' must be x|y|width|height (0..1) inside the image', label) from None
 
-def _apply(action, row, cue, used, plan):
+def _apply(action, row, cue, used, plan, seconds=None):
     """Fills one cue from a data row; raises FormatIssue on the first problem in that row."""
     target=row['target'];value=row['value']
     def blank_target():
@@ -132,17 +132,38 @@ def _apply(action, row, cue, used, plan):
         else:cue['settings']={action:_num(value,action,0,1)}
     elif action in ('distance','person_refs','person_refs_once'):
         scene_target()
-        if action=='distance':field,item='distanceSec',_num(value,'distance',-3600,3600)
+        if action=='distance':field,item='distanceSec',_num(value,'distance',-86400,86400)
         else:
             field='continuousPersonReferenceIds' if action=='person_refs' else 'oneShotPersonReferenceIds'
             try:item=reference_ids([v.strip() for v in value.split('|')] if value else [])
             except ValueError as exc:raise FormatIssue(str(exc),'value') from None
         cue['settings']={'scenes':{target.lower():{field:item}}}
+    elif action in ('ref_image','ref_image_once'):
+        # Each item is a saved REFERENCE CUTOUT name (looked up when the cue runs, so a cutout saved during the run still works)
+        # or, when it ends in .png/.jpg/.jpeg, an image file delivered next to the CSV (registered when the scenario is loaded).
+        scene_target()
+        if action=='ref_image_once' and not value:raise FormatIssue('ref_image_once value cannot be empty','value')
+        items=[v.strip() for v in value.split('|')] if value else []
+        files=[v for v in items if REFERENCE_FILE.fullmatch(v)]
+        try:cue['refImages']=reference_images({'scene':target.lower(),'field':'continuous' if action=='ref_image' else 'oneShot','names':[v for v in items if v not in files],'files':files})
+        except ValueError as exc:raise FormatIssue(str(exc),'value') from None
     elif action in ('pause','resume','generate'):
         blank_target()
         if value:raise FormatIssue(action+' needs an empty value','value')
         if action=='generate':cue['generate']=True
         else:cue['hold']=action
+    elif action=='wait':
+        blank_target()
+        if seconds==0:raise FormatIssue('wait cannot be at second 0','seconds')
+        parts=value.split('|')
+        label=parts[0].strip()
+        bad=len(parts)>2 or len(label)>60
+        timeout=None
+        if not bad and len(parts)==2 and parts[1].strip():
+            try:timeout=number(float(parts[1].strip()),'timeout',1,3600)
+            except (ValueError,TypeError):bad=True
+        if bad:raise FormatIssue('wait value is label or label|timeoutSec (label up to 60 characters; timeout 1-3600 s)','value')
+        cue['wait']={'label':label,'timeoutSec':timeout}
     elif action=='note':
         blank_target()
         cue['note']=value
@@ -153,7 +174,7 @@ def _issue(row, message, column=None, severity='error'):
     if column:out['column']=column
     return out
 
-def _image_file(base, value, cache):
+def _image_file(base, value, cache, exts=('.png',)):
     """Problem with an image path relative to the CSV folder, or None."""
     if '\\' in value or ':' in value or value.startswith('/') or Path(value).is_absolute():
         return 'Image path must be relative to the CSV folder and use /'
@@ -161,7 +182,7 @@ def _image_file(base, value, cache):
     try:inside=asset!=base and asset.relative_to(base) is not None
     except ValueError:inside=False
     if not inside:return 'Image path leaves the CSV folder: '+value
-    if not asset.name.lower().endswith('.png'):return 'Image must be a .png file: '+value
+    if not asset.name.lower().endswith(exts):return 'Image must be a %s file: %s'%('/'.join(exts),value)
     if not asset.is_file():return 'Image file not found: '+value
     if asset not in cache:
         cache[asset]=asset.stat().st_size
@@ -218,7 +239,7 @@ def collect(text, scenario_id='SCN-001', base=None):
                     if action=='end':
                         if row['value']:raise FormatIssue('end needs an empty value; put the duration in seconds','value')
                         if seconds is not None:end=(seconds,line)
-                _apply(action,row,cue,used,plan)
+                _apply(action,row,cue,used,plan,seconds)
                 if len(cue)>2:validate({'version':1,'id':'row-check','cues':[cue]})  # per-cue engine checks, attributed to this row
             except FormatIssue as exc:err(line,str(exc),exc.column)
             except (ValueError,TypeError) as exc:err(line,str(exc),_hint(str(exc)))
@@ -232,6 +253,10 @@ def collect(text, scenario_id='SCN-001', base=None):
             if action=='image' and row['value'] and base is not None:
                 problem=_image_file(base,row['value'],images)
                 if problem:err(line,problem,'value')
+            if action in ('ref_image','ref_image_once') and base is not None and cue.get('refImages'):
+                for item in cue['refImages']['files']:
+                    problem=_image_file(base,item,images,('.png','.jpg','.jpeg'))
+                    if problem:err(line,problem,'value')
             if seconds is not None and action not in META and action!='end':
                 if previous is not None and seconds<previous[0]:
                     warn(line,'seconds %g is earlier than row %d (%g); cues run in time order'%(seconds,previous[1],previous[0]),'seconds')

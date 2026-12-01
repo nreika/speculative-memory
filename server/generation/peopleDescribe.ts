@@ -280,10 +280,11 @@ export function groundTruthNote(people: PersonInfo[], count?: number): string {
 
 export function spanPhrase(d: number): string {
   const abs = Math.abs(d);
-  const m = Math.floor(abs / 60);
+  const h = Math.floor(abs / 3600);
+  const m = Math.floor((abs % 3600) / 60);
   const s = abs % 60;
-  const t = m > 0 ? `${m} minute${m > 1 ? "s" : ""}${s ? ` ${s} seconds` : ""}` : `${s} seconds`;
-  return `${t} ${d >= 0 ? "later" : "before"},`;
+  const parts = [h ? `${h} hour${h > 1 ? "s" : ""}` : "", m ? `${m} minute${m > 1 ? "s" : ""}` : "", s || (!h && !m) ? `${s} seconds` : ""].filter(Boolean);
+  return `${parts.join(" ")} ${d >= 0 ? "later" : "before"},`;
 }
 
 const OPPOSITE: Record<string, string> = { left: "right", right: "left", camera: "side", toward: "side", away: "side" };

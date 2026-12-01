@@ -16,6 +16,15 @@ test('invalid dimensions or decode failure reject, concurrent imports retain bot
 test('default Pillow decoder validates synthetic PNG and rejects truncated raster',async()=>{
  const directory=await fs.mkdtemp(path.join(os.tmpdir(),'browser-output-decode-'));try{const service=createBrowserOutputAssets({directory});assert.equal((await service.importImage({filename:'synthetic.png',imageDataUrl:dataUrl})).provenance,'uploaded');await assert.rejects(service.importImage({filename:'broken.png',imageDataUrl:'data:image/png;base64,'+png().subarray(0,33).toString('base64')}));}finally{await fs.rm(directory,{recursive:true,force:true});}
 });
+test('reuse returns the earlier upload with the same bytes and filename, also after a restart; otherwise a new copy',async()=>{
+ const f=await fixture();try{
+  const first=await f.service.importImage({filename:'person.png',imageDataUrl:dataUrl,reuse:true});
+  assert.equal((await f.service.importImage({filename:'person.png',imageDataUrl:dataUrl,reuse:true})).id,first.id);
+  assert.equal((await createBrowserOutputAssets({directory:f.directory,inspect}).importImage({filename:'person.png',imageDataUrl:dataUrl,reuse:true})).id,first.id,'sha256 survives a restart');
+  assert.notEqual((await f.service.importImage({filename:'other.png',imageDataUrl:dataUrl,reuse:true})).id,first.id,'another name is another reference');
+  assert.notEqual((await f.service.importImage({filename:'person.png',imageDataUrl:dataUrl})).id,first.id,'MAIN uploads always add a copy');
+ }finally{await fs.rm(f.directory,{recursive:true,force:true});}
+});
 test('public repository storage is refused',()=>{assert.throws(()=>createBrowserOutputAssets({directory:path.resolve('captures','imports')}));});
 test('synthetic PNG/JPEG/WebP all decode and retain uploaded provenance',async()=>{
  const directory=await fs.mkdtemp(path.join(os.tmpdir(),'browser-output-formats-'));

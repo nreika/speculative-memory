@@ -69,7 +69,7 @@ function temporalLabelCore(content, nowMs, known=true) {
   // 2026-10-21: a generated scene is labelled by its distance from its source frame (what it depicts), not by the wall clock:
   // a +30 s image took ~60 s to generate, so against the clock every future image read 'GENERATED PAST'.
   const d=content.distanceSecSigned;
-  const short=x=>{const n=Math.round(Math.abs(x));return n<60?n+'s':n%60?Math.floor(n/60)+'m'+(n%60)+'s':(n/60)+'m';};
+  const short=x=>{const n=Math.round(Math.abs(x));if(n<60)return n+'s';const h=Math.floor(n/3600),m=Math.floor(n%3600/60),s=n%60;return (h?h+'h':'')+(m?m+'m':'')+(s?s+'s':'');};
   // How long ago the image was generated stays visible next to its distance (2026-10-21).
   // Tone / Presence the scene was generated with, e.g. 'T1.0 P0.7'.
   const tp=Number.isFinite(content.tone)||Number.isFinite(content.presence)?' · '+(Number.isFinite(content.tone)?'T'+content.tone.toFixed(1):'')+(Number.isFinite(content.tone)&&Number.isFinite(content.presence)?' ':'')+(Number.isFinite(content.presence)?'P'+content.presence.toFixed(1):''):'';
@@ -143,7 +143,7 @@ export function coneGeometry(offsets) {
   const valid=Object.values(offsets).filter(x=>typeof x==='number'&&Number.isFinite(x));
   const range=Math.max(600,...valid.map(Math.abs));
   const position=x=>500+Math.sign(x)*Math.log1p(Math.abs(x))/Math.log1p(range)*450;
-  const label=x=>x===0?'NOW':`${x>0?'+':'−'}${Math.abs(x)>=60&&Math.abs(x)%60===0?`${Math.abs(x)/60} min`:`${Math.abs(x)} sec`}`;
+  const label=x=>{const a=Math.abs(x);return x===0?'NOW':`${x>0?'+':'−'}${a>=3600&&a%3600===0?`${a/3600} h`:a>=60&&a%60===0?`${a/60} min`:`${a} sec`}`;};
   const points=['a','b','c'].map((scene,index)=>{
     const d=offsets[scene];const known=typeof d==='number'&&Number.isFinite(d);
     const axisX=known?position(d):500;

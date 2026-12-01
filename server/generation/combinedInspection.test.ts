@@ -103,7 +103,7 @@ test('one combined observation distinguishes a supported surface from a grip and
  assert.match(body.prompt,/Touching or using a keyboard is NOT holding it/);
  assert.match(body.prompt,/one hand on a keyboard or holding a cup says NOTHING about the other hand/);
  for(const side of ['leftHand','rightHand'])assert.ok(body.format.properties.people.items.properties[side].properties.contact.enum.includes('surface_contact'));
- assert.equal(body.options.num_predict,1024);
+ assert.equal(body.options.num_predict,2048);
 });
 
 test('single finished-image caption shares the surface distinction without copying original holdings',async t=>{
@@ -152,7 +152,7 @@ test('visibility is required in the same call and archived facts suppress contra
   for(const side of ['leftHand','rightHand'])assert.deepEqual(body.format.properties.people.items.properties[side].required,['visibility','height','contact','palm']);
   assert.match(body.prompt,/identifiable hand\/palm\/fingers\/fist pixels/);
   assert.match(body.prompt,/an upright chest or high head alone is upper_body_only/);
-  assert.equal(body.options.num_predict,1024);
+  assert.equal(body.options.num_predict,2048);
 });
 
 test('new combined observations reject missing visibility without a fallback request',async t=>{
@@ -172,7 +172,7 @@ test('reference branch uses one source/reference/output request and keeps legacy
  const v=await inspectAndCaptionWithReferences(img,img,[castOriginal],[castReference],15);
  assert.equal(calls,1);assert.equal(body.images.length,3);assert.equal(body.images[0],Buffer.from('test').toString('base64'));assert.equal(body.images[1],Buffer.from('reference').toString('base64'));assert.equal(body.images[2],body.images[0]);
  assert.equal(v.ok,true);assert.equal(v.sourceCount,1);assert.equal(v.originalSourceCount,1);assert.equal(v.expectedInventoryCount,2);assert.deepEqual(v.outputToSource,[-1,0]);
- assert.equal(body.options.num_predict,1024);assert.match(body.prompt,/Inspect ONLY IMAGE 3/);assert.match(body.prompt,/two reference photos/);assert.match(body.prompt,/Never split one human identity across source\/ref IDs/);
+ assert.equal(body.options.num_predict,2048);assert.match(body.prompt,/Inspect ONLY IMAGE 3/);assert.match(body.prompt,/two reference photos/);assert.match(body.prompt,/Never split one human identity across source\/ref IDs/);
  assert.deepEqual(body.format.properties.people.items.properties.inventoryId.enum,['source:0','ref:uploaded-ref:0','unknown']);
  assert.equal(v.observationFacts.version,3);assert.doesNotMatch(JSON.stringify(v),/base64|imageDataUrl/);
 });
@@ -201,7 +201,7 @@ test('reference truncation fails after one request, and identical source referen
 test('new cast inspection schema follows nine allowed IDs without changing the legacy inspector or adding calls',async t=>{
  const refs=Array.from({length:9},(_,i)=>({...castReference,contentId:'ref-'+i,imageDataUrl:'data:image/png;base64,'+Buffer.from('unique-ref-'+i).toString('base64'),sha256:createHash('sha256').update('unique-ref-'+i).digest('hex')}));let calls=0,request:any;
  t.mock.method(globalThis,'fetch',async(_input:unknown,init?:RequestInit)=>{calls++;request=JSON.parse(String(init?.body));return Response.json({response:JSON.stringify({originalSourceCount:0,people:refs.map(r=>castPerson('ref:'+r.contentId+':0'))}),done_reason:'stop'});});
- const verdict=await inspectAndCaptionWithReferences(img,img,[],refs,15);assert.equal(verdict.ok,true);assert.equal(verdict.expectedInventoryCount,9);assert.equal(verdict.sourceCount,0);assert.equal(request.format.properties.people.maxItems,10);assert.equal(request.options.num_predict,1024);assert.equal(calls,1);assert.equal(request.images.length,11);
+ const verdict=await inspectAndCaptionWithReferences(img,img,[],refs,15);assert.equal(verdict.ok,true);assert.equal(verdict.expectedInventoryCount,9);assert.equal(verdict.sourceCount,0);assert.equal(request.format.properties.people.maxItems,10);assert.equal(request.options.num_predict,2048);assert.equal(calls,1);assert.equal(request.images.length,11);
 });
 
 test('extra_hand OR rule: CPU detector alone, VLM alone, both, and unavailable CPU falls back to the VLM',async t=>{

@@ -36,6 +36,9 @@ test('multipart parser and filename sanitising',()=>{
  assert.equal(sanitizeFilename('..\\..\\evil/../x y?.CSV',['.csv']),'x y_.csv');
  assert.equal(sanitizeFilename('.csv',['.csv']),null);assert.equal(sanitizeFilename('.hidden.csv',['.csv']),'f.hidden.csv');
  assert.equal(sanitizeFilename('_a.png',['.png']),'f_a.png');
+ assert.equal(sanitizeFilename('田中 1.JPG',['.jpg']),'f__ 1.jpg','CSV-style ASCII rule unchanged');
+ assert.equal(sanitizeFilename('..\\x/田中:さん?.jpg',['.jpg'],true),'田中_さん_.jpg');
+ assert.equal(sanitizeFilename('ガラス'.normalize('NFD')+'.png',['.png'],true),'ガラス.png','decomposed names are composed');
 });
 
 test('submit: page, check without saving, validation errors, oversize, image magic, success with sidecar, rate limit',async()=>{

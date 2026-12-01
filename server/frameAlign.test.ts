@@ -22,12 +22,18 @@ test('parseFrameAlign validates the worker JSON and never turns garbage into a p
  assert.deepEqual(parseFrameAlign({status:'no-alignment',inliers:0,edgeIou:.2}),{status:'no-alignment',edgeIou:.2,inliers:0});
 });
 test('framing thresholds: 17-28-38 C fails on dy, the accepted ranges of the same loop pass',()=>{
- assert.equal(framingDriftReason(aligned({scale:1.0013,dx:.0148,dy:-.1859,rotationDeg:-1.014,inliers:893,edgeIou:.535})),'dy -18.6%');
+ // 2026-11-06 16:58 (operator): a pure shift no longer rejects (shift limit 0.20); this 2026-10-19 case is left to the belongings check.
+ assert.equal(framingDriftReason(aligned({scale:1.0013,dx:.0148,dy:-.1859,rotationDeg:-1.014,inliers:893,edgeIou:.535})),null);
  for(const ok of [aligned({scale:.9916,dx:-.0064,dy:-.0017,edgeIou:.77}),aligned({scale:1.0005,dx:-.0024,dy:.0008,rotationDeg:.037}),aligned({scale:.97,dx:.0365,edgeIou:.68})])assert.equal(framingDriftReason(ok),null);
+ // 2026-11-06 (later): strict limits restored, scale 0.06 / shift 0.04 / rotation 2 deg (a clean drift is realigned first, framingRealign.ts).
+ // 2026-11-12: zoom limit 0.04.
+ for(const ok of [aligned({scale:.965}),aligned({scale:1.035}),aligned({dx:.035}),aligned({dy:-.035}),aligned({rotationDeg:1.5})])assert.equal(framingDriftReason(ok),null);
  assert.match(framingDriftReason(aligned({scale:.93}))!,/scale 0\.930/);
  assert.match(framingDriftReason(aligned({scale:1.07}))!,/scale 1\.070/);
- assert.match(framingDriftReason(aligned({dx:.05}))!,/dx 5\.0%/);
- assert.match(framingDriftReason(aligned({rotationDeg:2.5}))!,/rotation 2\.5 deg/);
+ assert.match(framingDriftReason(aligned({dx:.21}))!,/dx 21\.0%/);
+ assert.match(framingDriftReason(aligned({dy:-.205}))!,/dy -20\.5%/);
+ assert.equal(framingDriftReason(aligned({dy:-.108})),null);
+ assert.match(framingDriftReason(aligned({rotationDeg:3.5}))!,/rotation 3\.5 deg/);
  // too few inliers: geometry is not trusted; only a very low edge IoU rejects
  assert.equal(framingDriftReason(aligned({scale:1.5,inliers:20,edgeIou:.6})),null);
  assert.match(framingDriftReason(aligned({scale:1.5,inliers:20,edgeIou:.2}))!,/only 20 matching features/);
@@ -37,12 +43,12 @@ test('framing thresholds: 17-28-38 C fails on dy, the accepted ranges of the sam
 });
 test('withFraming rejects with defect framing_drift and keeps an earlier defect',()=>{
  const base:{ok:boolean|null;reason:string;defect?:'extra_hand'|'framing_drift'}={ok:true,reason:'Every original person appears once'};
- const v=withFraming(base,aligned({dy:-.19}));
- assert.equal(v.ok,false);assert.equal(v.defect,'framing_drift');assert.match(v.reason,/^framing_drift: .*dy -19\.0%/);
- const hand=withFraming({ok:false as boolean|null,reason:'extra_hand: x',defect:'extra_hand' as 'extra_hand'|'framing_drift'},aligned({dy:-.19}));
+ const v=withFraming(base,aligned({scale:1.19}));
+ assert.equal(v.ok,false);assert.equal(v.defect,'framing_drift');assert.match(v.reason,/^framing_drift: .*scale 1\.190/);
+ const hand=withFraming({ok:false as boolean|null,reason:'extra_hand: x',defect:'extra_hand' as 'extra_hand'|'framing_drift'},aligned({scale:1.19}));
  assert.equal(hand.defect,'extra_hand');assert.match(hand.reason,/extra_hand: x; framing_drift/);
  assert.equal(withFraming(base,{status:'unavailable'}),base);
- assert.equal(framingFacts(aligned({dy:-.19})).drift,'dy -19.0%');assert.equal(framingFacts(aligned()).drift,undefined);
+ assert.equal(framingFacts(aligned({dy:-.21})).drift,'dy -21.0%');assert.equal(framingFacts(aligned({dy:-.19})).drift,undefined);assert.equal(framingFacts(aligned()).drift,undefined);
 });
 test('inspectAndCaption runs the framing check against frameSource (NOW), records facts, and falls back to VLM-only',async t=>{
  const seen:Buffer[][]=[];
@@ -53,10 +59,10 @@ test('inspectAndCaption runs the framing check against frameSource (NOW), record
   t.mock.method(frameAligner,'align',async(s:Buffer,o:Buffer)=>{seen.push([s,o]);return r;});
   return inspectAndCaption('data:image/png;base64,UkVDRU5U',img,1,15,[],undefined,frameSource);
  };
- let v=await run(aligned({dy:-.1859,rotationDeg:-1.014,inliers:893,edgeIou:.535}),'data:image/jpeg;base64,Tk9X');
+ let v=await run(aligned({scale:1.12,dy:-.1859,rotationDeg:-1.014,inliers:893,edgeIou:.535}),'data:image/jpeg;base64,Tk9X');
  assert.equal(v.ok,false);assert.equal(v.defect,'framing_drift');
  assert.equal(seen.at(-1)![0].toString(),'NOW');assert.equal(seen.at(-1)![1].toString(),'test');
- assert.equal(v.observationFacts.framing?.dy,-.1859);assert.equal(v.observationFacts.framing?.drift,'dy -18.6%');
+ assert.equal(v.observationFacts.framing?.dy,-.1859);assert.equal(v.observationFacts.framing?.drift,'scale 1.120');// a pure shift (dy -18.6 %) alone is no drift since 16:58
  v=await run(aligned());assert.equal(v.ok,true);assert.equal(seen.at(-1)![0].toString(),'RECENT');// default: source
  v=await run({status:'unavailable'});assert.equal(v.ok,true);assert.equal(v.observationFacts.framing?.status,'unavailable');
 });
@@ -76,7 +82,8 @@ test('frame-align.py on the archived 17-28-38 frames: C drifts, A keeps the fram
  const now=fs.readFileSync(path.join(dir,'2026-10-19_17-27-37_NOW.jpg'));
  const c=await alignFrames(now,fs.readFileSync(path.join(dir,'2026-10-19_17-27-37_C.png')));
  if(c.status==='unavailable')return t.skip('python/cv2 unavailable');
- assert.match(framingDriftReason(c)??'',/dy -1\d\.\d%/);
+ // Measured as a large downward shift; since 2026-11-06 16:58 a pure shift alone is not framing_drift (shift limit 0.20).
+ assert.ok(c.dy!<-0.1,`dy ${c.dy}`);
  const a=await alignFrames(now,fs.readFileSync(path.join(dir,'2026-10-19_17-27-37_A.png')));
  assert.equal(framingDriftReason(a),null);assert.ok(a.edgeIou!>.75);
 });

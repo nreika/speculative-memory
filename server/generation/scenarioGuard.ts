@@ -190,6 +190,8 @@ export interface GuardRecord {
   duplicateRetried?: boolean;
   /** Per-scene sceneExtras check: reflected in the scenario text? (only scenes that had an extra) */
   extras?: Record<string, { reflected: boolean; retried: boolean; synthesized?: boolean; source?: 'server'; text?: string; english?: string }>;
+  /** History-based intent applied to a future scene without an operator direction (historyIntent.ts). */
+  historyIntent?: Record<string, { goal: string; goalJa: string; en: string; caption: string }>;
   /** The person detector's verdict on the source frame (null person = failed / not run). */
   detector?: { person: boolean | null; count?: number; elapsedMs: number; doneReason?: string; raw?: string };
   /** Where "occupied" came from: the detector, the scene_description text, both, or none (= empty). */

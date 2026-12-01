@@ -1,15 +1,12 @@
-# Restart ComfyUI (port 8000) after a hang: a job stuck inside a kernel keeps the queue blocked and neither
+# Restart the turbo ComfyUI (port 8001) after a hang: a job stuck inside a kernel keeps the queue blocked and neither
 # POST /interrupt nor POST /queue {"clear":true} removes it (2026-10-17: 7 h of failed captures).
-#   1) stop the python.exe that LISTENs on :8000 and its parent python.exe (the Comfy Desktop .venv launcher)
-#   2) start ComfyUI detached (Invoke-CimMethod Win32_Process Create; survives this shell), log appended to
-#      Documents\ComfyUI\comfyui-manual-restart.log
+#   1) stop the python.exe that LISTENs on :8001 and its parent python.exe (the venv launcher)
+#   2) start it again with scripts\start-comfy8001.ps1 (hidden; logs in qwen21-turbo-lab\runtime\comfy8001-autostart*.log)
 #   3) wait up to 75 s for GET /queue; exit 0 = answering, 2 = still down
 # The Node server calls this itself (server/generation/comfyWatchdog.ts) and never while a capture is running.
-param([int]$Port = 8000, [int]$WaitSec = 75, [switch]$DryRun)
-$py = 'C:\Users\nmrei\Documents\ComfyUI\.venv\Scripts\python.exe'
-$cwd = 'C:\Users\nmrei\AppData\Local\Comfy-Desktop\ComfyUI-Installs\ComfyUI'
-$base = 'C:\Users\nmrei\Documents\ComfyUI'
-$log = Join-Path $base 'comfyui-manual-restart.log'
+# 2026-11-12: this used to start Comfy Desktop on :8000, which the system no longer uses.
+param([int]$Port = 8001, [int]$WaitSec = 75, [switch]$DryRun)
+$starter = Join-Path $PSScriptRoot 'start-comfy8001.ps1'
 
 $conn = if ($DryRun) { $null } else { Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1 }
 $stopAt = Get-Date
@@ -24,19 +21,8 @@ if ($conn) {
   }
 } else { "nothing listening on :$Port" }
 
-$args = @(
-  '-s', 'ComfyUI\main.py', '--feature-flag', 'show_signin_button=true',
-  '--base-directory', $base, '--user-directory', "$base\user",
-  '--database-url', "sqlite:///$base\user\comfyui.db", '--port', "$Port", '--enable-manager',
-  '--extra-model-paths-config', '"C:\Users\nmrei\AppData\Roaming\Comfy Desktop\instance-model-paths\inst-1787892066438.yaml"',
-  '--input-directory', "$base\input", '--output-directory', "$base\output"
-) -join ' '
-$cmd = "cmd.exe /c `"cd /d $cwd && `"$py`" $args >> `"$log`" 2>&1`""
-if ($DryRun) { "DRY RUN: $cmd"; exit 0 }
-# ShowWindow=0 (SW_HIDE): no console window is left open on the desktop
-$si = New-CimInstance -ClassName Win32_ProcessStartup -ClientOnly -Property @{ ShowWindow = [uint16]0 }
-$rc = (Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = $cmd; CurrentDirectory = $cwd; ProcessStartupInformation = $si }).ReturnValue
-"started rc=$rc"
+if ($DryRun) { "DRY RUN: would run $starter"; exit 0 }
+& $starter
 
 for ($i = 0; $i -lt $WaitSec; $i++) {
   try {
@@ -46,4 +32,4 @@ for ($i = 0; $i -lt $WaitSec; $i++) {
   } catch {}
   Start-Sleep 1
 }
-"ComfyUI still not answering after $WaitSec s (see $log)"; exit 2
+"ComfyUI still not answering after $WaitSec s (see qwen21-turbo-lab\runtime\comfy8001-autostart.err.log)"; exit 2

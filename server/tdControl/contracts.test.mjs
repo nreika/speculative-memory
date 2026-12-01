@@ -68,3 +68,15 @@ test('Control keeps the direction fields editable while a scenario owns the layo
  assert.match(src,/Editable during the scenario; applies at the next generation\./);
  assert.match(src,/scheduleDirectionSave\(\)/);assert.match(src,/},1000\)/);
 });
+test('Control input preview has a watchdog with stills fallback and backoff',()=>{
+ const src=fs.readFileSync(new URL('./control.mjs',import.meta.url),'utf8');
+ assert.match(src,/Stream reconnecting/);assert.match(src,/Stream unavailable \(429\): showing stills/);
+ assert.match(src,/function dropPreviewStream/);assert.match(src,/Math\.min\(60000,10000\*2\*\*\(streamFails-1\)\)/);
+ assert.match(src,/mean<6/);assert.match(src,/watchSame>=3/);assert.match(src,/naturalWidth/);assert.match(src,/function restartPreviewStream/);
+ assert.doesNotMatch(src,/STREAM_URL\+'\?/);assert.match(src,/},4000\)/);
+});
+test('Direction fields autosave on blur with or without a scenario',()=>{
+ const src=fs.readFileSync(new URL('./control.mjs',import.meta.url),'utf8');
+ assert.doesNotMatch(src,/function scheduleDirectionSave\(\)\{\s*if\(!latest\?\.scenario\?\.ownsLayout/);
+ assert.match(src,/addEventListener\('focusout'/);assert.match(src,/function directionSavedHint/);assert.match(src,/hint\.textContent='saved'/);
+});

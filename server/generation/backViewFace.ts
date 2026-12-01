@@ -8,21 +8,24 @@ import path from 'node:path';
 
 export type FaceCounter=(imageDataUrl:string)=>Promise<number|null>;
 
-/** Face count of a data-URL image through the Python worker; null when the detector is unavailable or fails. */
-export const countFacesWithWorker:FaceCounter=(imageDataUrl)=>new Promise(resolve=>{
+export interface WorkerFaceBox{x:number;y:number;width:number;height:number}
+/** Face boxes (fractions of the frame) of a data-URL image through the Python worker; null when the detector is unavailable or fails. */
+export const faceBoxesWithWorker=(imageDataUrl:string):Promise<WorkerFaceBox[]|null>=>new Promise(resolve=>{
   const m=/^data:image\/[^;]+;base64,(.+)$/.exec(imageDataUrl);if(!m)return resolve(null);
   const python=process.env.FACE_DETECTOR_PYTHON||path.join(process.env.USERPROFILE||'','claude-code/runtime-face-detector/Scripts/python.exe');
   const worker=path.resolve('scripts/browser-face-boxes.py');
   let output='',done=false;
-  const finish=(value:number|null)=>{if(done)return;done=true;clearTimeout(timer);resolve(value);};
+  const finish=(value:WorkerFaceBox[]|null)=>{if(done)return;done=true;clearTimeout(timer);resolve(value);};
   let child:ReturnType<typeof spawn>;
   try{child=spawn(python,['-u',worker],{windowsHide:true,stdio:['pipe','pipe','pipe']});}catch{return resolve(null);}
   const timer=setTimeout(()=>{child.kill();finish(null);},8000);
   child.stderr?.resume();child.on('error',()=>finish(null));child.stdin?.on('error',()=>finish(null));
   child.stdout?.on('data',chunk=>{output+=String(chunk);if(output.length>100000){child.kill();finish(null);}});
-  child.on('close',()=>{try{const r=JSON.parse(output);finish(r&&(r.status==='detected'||r.status==='no-faces')&&Array.isArray(r.boxes)?r.boxes.length:null);}catch{finish(null);}});
+  child.on('close',()=>{try{const r=JSON.parse(output);finish(r&&(r.status==='detected'||r.status==='no-faces')&&Array.isArray(r.boxes)&&r.boxes.every((x:WorkerFaceBox)=>x&&[x.x,x.y,x.width,x.height].every(Number.isFinite))?r.boxes.map((x:WorkerFaceBox)=>({x:x.x,y:x.y,width:x.width,height:x.height})):null);}catch{finish(null);}});
   child.stdin?.end(JSON.stringify({image:m[1]}));
 });
+/** Face count of a data-URL image through the Python worker; null when the detector is unavailable or fails. */
+export const countFacesWithWorker:FaceCounter=async(imageDataUrl)=>{const b=await faceBoxesWithWorker(imageDataUrl);return b?b.length:null;};
 
 export interface BackViewVerdict{ok:boolean|null;reason:string;defect?:string}
 

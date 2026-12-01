@@ -9,6 +9,7 @@ import {registerBrowserDisplayRoutes,isBrowserDisplayImageUrl} from './server/br
 import {registerBrowserOutputsRoutes,browserOutputsAccess,type BrowserOutputsStore} from './server/browserOutputs';
 import {createBrowserOutputSources} from './server/browserOutputSources';
 import {createBrowserOutputAssets} from './server/browserOutputAssets';
+import {resolveReferenceNames,referenceNameList} from './server/referenceNames';
 import {createBrowserOutputRecordings} from './server/browserOutputRecordings';
 import {createBrowserOutputThumbnails} from './server/browserOutputThumbnails';
 import {createCaptureThumbs} from './server/captureThumbs';
@@ -18,6 +19,7 @@ import {browserOutputCurrent} from './server/browserOutputCurrent';
 import {installTdBrowserControl} from './server/tdControl/node-proxy.mjs';
 import {createScenarioSubmitRouter} from './server/scenarioSubmit';
 import {createNativeOperator} from './server/nativeOperator';
+import {registerStreamDeckRoutes} from './server/streamDeck';
 import {createScenarioRunArchive,registerScenarioRunRoutes} from './server/scenarioRunArchive';
 import {createOperatorScenarioOutputs} from './server/operatorScenarioOutputs';
 import {EventEmitter} from 'node:events';
@@ -52,6 +54,8 @@ import type { PlanTrace } from './server/generation/vlmClient';
 import { describePeople, DESCRIBE_PROMPT, DESCRIBE_SCHEMA } from './server/generation/peopleDescribe';
 import { cropRectFor, figureCropFor, headCropFor, imageSize, type CropRect } from './server/generation/referenceCrop';
 import { behindViewSentence } from './server/generation/orchestrator';
+import { intentScenes, predictHistoryIntents } from './server/generation/historyIntent';
+import { hasReferenceWord, referencePersonLabel, replaceReferenceWords } from './server/generation/referencePersonText';
 import { sceneBelongings, inspectionBelongings } from './server/generation/behindViewPlacement';
 import { mentionsPerson } from './server/generation/scenarioGuard';
 import {
@@ -118,14 +122,19 @@ import { createCaptureQa } from './server/qa/imageJudge';
 import { GenerationArchive, generationIdFromFilename, archiveRootDir } from './server/archive/generationArchive';
 import { comfyConfig } from './server/generation/comfyClient';
 import { vlmConfig } from './server/generation/vlmClient';
-import { describeGeneratedImage } from './server/generation/fidelity';
-import { generateUniquePeople } from './server/generation/peopleIntegrity';
+import { describeGeneratedImage, actionBackView, uniqueActionPerson } from './server/generation/fidelity';
+import { describeActorAction } from './server/generation/observedAction';
+import { generateUniquePeople, sameImageBytes } from './server/generation/peopleIntegrity';
 import { inspectAndCaption, inspectAndCaptionWithReferences, inspectionDefectType } from './server/generation/combinedInspection';
 import {inspectCountedImage} from './server/generation/countInspection';
-import { detectPeople, extraPeopleVerdict } from './server/generation/lightPeopleDetector';
+import {startComfyWatchdog} from './server/comfyWatchdog';
+import {realignCandidate,realignTrace} from './server/generation/framingRealign';
+import { detectPeople, extraPeopleVerdict, addedPersonVerdict } from './server/generation/lightPeopleDetector';
+/** 2026-11-08 user: 「人数テスト切って」. People count / identity rejections run only with PEOPLE_COUNT_CHECK=on (read per scene). */
+const peopleCountCheck = () => process.env.PEOPLE_COUNT_CHECK === 'on';
 import { appendQaRow } from './server/qa/localJudge';
-import { withJapaneseSpan } from './server/generation/spanFix';
-import { buildStateLedger, judgePastContinuity, stateLedgerNote, type PastHistoryRow } from './server/generation/pastScene';
+import { withJapaneseSpan, withEnglishSpan } from './server/generation/spanFix';
+import { buildStateLedger, judgePastContinuity, stateLedgerNote, isPastDistance, pastJapaneseText, type PastHistoryRow } from './server/generation/pastScene';
 import { getCostTracker } from './server/usage/costTracker';
 import { buildPublicUrl, resolveNotifyHost, resolvePublicBaseUrl } from './server/network/notifyTarget';
 import { registerPresenceRoutes } from './server/presence/routes';
@@ -134,10 +143,10 @@ import { getComfyWatchdog } from './server/generation/comfyWatchdog';
 import { obstructedSince, withObstructionNote } from './server/events/obstruction';
 import { operatorWarnings } from './server/operatorWarnings';
 import { sceneNotes } from './server/sceneNotes';
-import { withBackViewFace, countFacesWithWorker } from './server/generation/backViewFace';
-import { behindViewRetryAnchor } from './server/generation/editPrompt';
-import { personFrameShift } from './server/generation/personFrame';
-import { toneMismatch, rewriteForTone, forceToneWording, plansNearIdentical, planSimilarity, rememberToneAction, recentActionList, actionIsCheckable, backViewForbiddenHit, backViewFallback } from './server/generation/toneEnforce';
+import { withBackViewFace, countFacesWithWorker, faceBoxesWithWorker, type WorkerFaceBox } from './server/generation/backViewFace';
+import { behindViewRetryAnchor, isExtremeCloseUp } from './server/generation/editPrompt';
+import { personResize, PERSON_RESIZE_LIMITS } from './server/generation/personFrame';
+import { alignClothes, toneMismatch, rewriteForTone, forceToneWording, plansNearIdentical, planSimilarity, rememberToneAction, rememberSceneAction, recentActionList, actionIsCheckable, backViewForbiddenHit, backViewFallback } from './server/generation/toneEnforce';
 import { CaptureEventStore, captureBatchCounts, captureExecutionSource, captureInputIdentity, type CaptureEvent as CaptureEventRow } from './server/events/captureEvents';
 import { registerEventRoutes } from './server/events/routes';
 import { QaService } from './server/qa/qaService';
@@ -152,7 +161,8 @@ import {TurboCandidateGeometryError} from './server/generation/turboCandidate';
 import {createDisplayErrorLog} from './server/displayErrors';
 import {finalizeOrphanGenerations} from './server/archive/finalizeOrphans';
 import {createHistoryJa,translateWithOllama,peopleFooterJa,historyLinePrefixJa} from './server/history/historyJa';
-import {setRequireJapaneseCaptions} from './server/generation/vlmClient';
+import {setRequireJapaneseCaptions,insertCaptionSetting,translateDisplayTextToJapanese,captureKeyOf} from './server/generation/vlmClient';
+import {heldObjectMismatch,observedHeldSentence} from './server/generation/heldObject';
 setRequireJapaneseCaptions(true);
 
 interface CaptureEvent extends Partial<CaptureHistoryEcho> {
@@ -864,6 +874,9 @@ async function startServer() {
   let nativeOperator:Awaited<ReturnType<typeof createNativeOperator>>|undefined;
   let browserOutputs:BrowserOutputsStore|undefined;
   let personReferenceAssets:ReturnType<typeof createScenePersonReferenceAssets>|undefined;
+  // Uploaded images (MAIN "+ Person image" and REFERENCE CUTOUT) for CSV ref_image name lookup.
+  let listUploadedAssets:(()=>Promise<{id:string;caption:string;imageUrl:string}[]>)|undefined;
+  let importUploadedAsset:((input:{filename:string;imageDataUrl:string;reuse?:boolean})=>Promise<{id:string}>)|undefined;
   const pinnedPersonReferences=new WeakMap<object,ResolvedPersonReferences>();
   const preflightScenePersonReferences=async(body:Readonly<Record<string,any>>,mobile=false)=>{
     const control=parseScenarioControl(body.scenarioControl);
@@ -886,6 +899,9 @@ async function startServer() {
     }
   }
   app.use(createScenarioSubmitRouter(()=>nativeOperator?.submissions)); // external scenario CSV submissions (/submit/, POST /api/scenario-submit); before cors()
+  // Stream Deck NEXT at CSV wait rows (laptop over Tailscale, header token STREAMDECK_TOKEN); before cors() so no CORS headers.
+  const operatorInitializing=()=>Object.assign(Error(nativeOperatorMode?'Native operator is initializing':'Native operator is not enabled'),{statusCode:503});
+  registerStreamDeckRoutes(app,{token:()=>process.env.STREAMDECK_TOKEN,status:()=>{if(!nativeOperator)throw operatorInitializing();return nativeOperator.streamDeckStatus();},next:async()=>{if(!nativeOperator)throw operatorInitializing();return nativeOperator.scenarioNext('streamdeck');}});
   app.use(cors());
   app.use(express.json({ limit: '50mb' }));
   // Browser-side display problems (screens on the tailnet or through the public gate) -> logs/display-errors.jsonl.
@@ -976,6 +992,7 @@ async function startServer() {
   try {
     const privateOutputRoot=path.dirname(path.resolve(archiveRootDir()));
     const outputAssets=createBrowserOutputAssets({directory:path.join(privateOutputRoot,'browser-output-assets'),repositoryRoot:process.cwd()});
+    listUploadedAssets=()=>outputAssets.list();importUploadedAsset=input=>outputAssets.importImage(input);
     personReferenceAssets=createScenePersonReferenceAssets({assets:outputAssets,directory:path.join(privateOutputRoot,'scene-person-reference-observations'),modelKey:vlmConfig.model+':'+createHash('sha256').update(JSON.stringify([DESCRIBE_PROMPT,DESCRIBE_SCHEMA])).digest('hex'),describe:async(imageDataUrl,signal)=>{// Phone photos (e.g. 4000x3000) are rejected by Ollama; describe a 1280px copy instead.
 const m=/^data:image\/[a-z]+;base64,(.+)$/i.exec(imageDataUrl);const small=m?'data:image/jpeg;base64,'+(await resizeToMaxPx(Buffer.from(m[1],'base64'),1280)).toString('base64'):imageDataUrl;const result=await describePeople(small,{signal});if(!result.ok)throw Error('Reference person observation unavailable');return {people:result.people};}});
     registerScenePersonReferenceRoutes(app,{service:personReferenceAssets,allowedHosts:new Set(process.env.TD_CONTROL_ALLOWED_HOSTS?.split(',').map(host=>host.trim()).filter(Boolean)??['localhost:3000','127.0.0.1:3000'])});
@@ -1831,6 +1848,19 @@ const m=/^data:image\/[a-z]+;base64,(.+)$/i.exec(imageDataUrl);const small=m?'da
         try{observedPersonReferences=await personReferenceAssets!.observe(resolvedPersonReferences,signal);}
         catch(error){if(signal?.aborted)throw error;console.warn('[person-ref] '+String((error as Error).message)+'; generating without reference people');operatorWarnings.push('person-ref','参照画像を読み取れなかったため、参照人物なしで生成しました ('+String((error as Error).message)+')',captureId);sceneNotes.add(captureId,'all','参照画像を読み取れず、参照人物なしで生成 ('+String((error as Error).message)+')','warn');}
       }
+      // 2026-11-06 (operator): 「参照画像の人」 never reaches the output text. Each scene direction naming the reference image gets a
+      // Japanese description of the person seen in that scene's reference image (referencePersonText.ts); the caption, the
+      // English action and the planner read the replaced text.
+      if (sceneExtras) {
+        for (const key of ['gen_a', 'gen_b', 'gen_c'] as const) {
+          const text = sceneExtras[key];
+          if (!hasReferenceWord(text)) continue;
+          const person = observedPersonReferences?.[key]?.[0]?.people?.[0];
+          const label = await referencePersonLabel(person, { signal });
+          sceneExtras[key] = replaceReferenceWords(text!, label);
+          console.log(`[extras] ${key}: reference-image wording -> "${sceneExtras[key]}"`);
+        }
+      }
       if (typeof described.obstructed === 'boolean') {
         evt.obstructed = described.obstructed;
         evt.obstructedBy = described.obstructedBy || undefined;
@@ -1868,7 +1898,22 @@ const m=/^data:image\/[a-z]+;base64,(.+)$/i.exec(imageDataUrl);const small=m?'da
       const avoidNote = recentActionList().length ? 'Do not repeat any of these recent actions; choose different movements and different objects: ' + recentActionList().map((x) => '"' + x.replace(/"/g, "'") + '"').join(' | ') : '';
       const planContextNote = [contextNote, ledgerNote, avoidNote].filter(Boolean).join('\n');
 
+      // 2026-11-06 (operator): a future scene without an operator direction predicts, from the History, what the people want to
+      // do next and gets a detailed action (historyIntent.ts; local Ollama, never paid). A failure keeps the normal planner text.
+      const intentWanted = people.length > 0 && formattedHistory.lines.length > 0
+        ? intentScenes({ distances: sceneDistances, tones: sceneDistances.map((_, i) => toneAt(sceneParams, i)), directions: (sceneExtras ?? {}) as Record<string, string | undefined> })
+        : [];
+      const historyIntentResult = intentWanted.length
+        ? await predictHistoryIntents({ history: formattedHistory.lines, people, objects: (described.belongings ?? []).map((b) => b.name).filter(Boolean), scenes: intentWanted, signal })
+        : null;
+      if (intentWanted.length) console.log(`[intent] ${captureId}: ${historyIntentResult ? `${Object.keys(historyIntentResult.intents).join(',')} in ${historyIntentResult.ms}ms` : 'none (call failed or no valid answer)'}`);
       const vlmTrace: PlanTrace = {};
+      // History intent applied to scene i (the planner replaced its text): treated like a direction for the rewrites below.
+      const intentAt = (i: number): boolean => !!vlmTrace.guard?.historyIntent?.[`gen_${String.fromCharCode(97 + i)}`];
+      // 2026-11-06 16:01:33: an applied operator direction (continuous / one shot / scenario prompt) DEFINES the scene's action: Tone
+      // enforcement, the duplicate / near-identical replacements and the back-view bans + face-on-back inspection are skipped for it
+      // (the operator may ask the person to turn to the camera with a phone).
+      const directionAt = (i: number): boolean => { const k = `gen_${String.fromCharCode(97 + i)}`; return !!String((sceneExtras as Record<string, string | undefined> | undefined)?.[k] ?? '').trim() && vlmTrace.guard?.extras?.[k]?.source === 'server'; };
       const vlmStartedAt = Date.now();
       setStage('plan');
       const planArgs = {
@@ -1887,8 +1932,12 @@ const m=/^data:image\/[a-z]+;base64,(.+)$/i.exec(imageDataUrl);const small=m?'da
         people,
         sceneDistances,
         vlmBackend: backends.vlm,
+        historyIntents: historyIntentResult?.intents,
       };
       let scenarios = await predictScenarios(planArgs);
+      for (const [key, it] of Object.entries(vlmTrace.guard?.historyIntent ?? {})) {
+        sceneNotes.add(captureId, key.slice(-1).toUpperCase(), it.goalJa ? `History から予測した目的: ${it.goalJa}（指示がないので、その次の一歩を詳しく描く）` : 'History から次の行動を予測して詳しく描く（指示なし）', 'info');
+      }
       // Tone enforcement (2026-10-20): the planner ignores the Tone sentence, so a scene whose wording contradicts its
       // tone band ("slightly" at TONE 1) is rewritten once; a failed rewrite keeps the original plan.
       const recentPersonScene = people.length === 0 && !!recentPerson;
@@ -1904,6 +1953,7 @@ const m=/^data:image\/[a-z]+;base64,(.+)$/i.exec(imageDataUrl);const small=m?'da
       // ("stands quietly ...") used to ignore Tone and the time span.
       if ((people.length > 0 || recentPersonScene) && backends.vlm !== 'gemini') {
         await Promise.all(scenarios.map(async (scenario, index) => {
+          if (directionAt(index) || intentAt(index)) return;
           if (recentPersonScene && !/^the person\b/i.test(String(scenario?.prediction_prompt ?? ''))) return;
           // A person seen from behind is rewritten like everybody else; the rewrite is told to use an in-place arm / upper-body action.
           const tone = toneAt(sceneParams, index);
@@ -1928,7 +1978,7 @@ const m=/^data:image\/[a-z]+;base64,(.+)$/i.exec(imageDataUrl);const small=m?'da
           let fixed = await rewriteForTone({ tone, english, japanese, seconds: sceneDistances[index] ?? null, objects, cautious, backView: awayPerson, signal });
           if (!fixed) fixed = await rewriteForTone({ tone, english, japanese, seconds: sceneDistances[index] ?? null, objects, cautious, backView: awayPerson, signal });
           if (!fixed && awayPerson) { fixed = backViewFallback(index, sceneDistances[index] ?? null, backActor(), people.length > 1); sceneNotes.add(captureId, scene, `Tone ${tone.toFixed(2)} の書き直しに失敗したため、後ろ向き用の腕・上半身の動作に差し替えた`, 'warn'); }
-          else if (!fixed) { fixed = forceToneWording(mismatch, english, japanese); console.warn(`[tone] ${captureId} ${scene}: rewrite failed twice; weak words replaced`); sceneNotes.add(captureId, scene, `Tone ${tone.toFixed(2)} に合わない計画（${mismatch==='too_weak'?'弱すぎ':mismatch==='implausible'?'不自然（芝居がかった動き）':'強すぎ'}）。書き直しに2回失敗し、言葉を置き換えた`, 'warn'); }
+          else if (!fixed) { const forced = forceToneWording(mismatch, english, japanese, { tone, seconds: sceneDistances[index] ?? null, index, objectsText: objects.join(" ") }); fixed = forced; console.warn(`[tone] ${captureId} ${scene}: rewrite failed twice; ${forced.family ? `replaced by family ${forced.family}` : 'weak words replaced'}`); sceneNotes.add(captureId, scene, `Tone ${tone.toFixed(2)} に合わない計画（${mismatch==='too_weak'?'弱すぎ':mismatch==='implausible'?'不自然（芝居がかった動き）':'強すぎ'}）。書き直しに2回失敗${forced.familyJa ? `したため、動きの分類『${forced.familyJa}』に差し替えた` : 'し、言葉を置き換えた'}`, 'warn'); }
           else sceneNotes.add(captureId, scene, `Tone ${tone.toFixed(2)} に合わない計画（${mismatch==='too_weak'?'弱すぎ':mismatch==='implausible'?'不自然（芝居がかった動き）':'強すぎ'}）を書き直した。元: ${japanese}`, 'info');
           console.log(`[tone] ${captureId} ${scene}: ${mismatch} at tone ${tone.toFixed(2)} -> rewritten: ${fixed.prediction_prompt}`);
           scenario.prediction_prompt = fixed.prediction_prompt;
@@ -1943,7 +1993,7 @@ const m=/^data:image\/[a-z]+;base64,(.+)$/i.exec(imageDataUrl);const small=m?'da
       // Two scenes of one capture with practically the same action (bottle-to-chest in A and B) are never published as they are:
       // the later one is rewritten once, told not to repeat the earlier action.
       for (let j = 1; j < scenarios.length; j += 1) {
-        if (scenarios[j].skipped || people.length === 0 || backends.vlm === 'gemini') continue;
+        if (scenarios[j].skipped || people.length === 0 || backends.vlm === 'gemini' || directionAt(j) || intentAt(j)) continue;
         const earlier = scenarios.slice(0, j).find((s) => !s.skipped && planSimilarity(s.prediction_prompt, scenarios[j].prediction_prompt) >= 0.7);
         if (!earlier) continue;
         rememberToneAction(earlier.prediction_prompt);
@@ -1953,7 +2003,8 @@ const m=/^data:image\/[a-z]+;base64,(.+)$/i.exec(imageDataUrl);const small=m?'da
         if (again) { sceneNotes.add(captureId, String.fromCharCode(65 + j), '同じ撮影内で別の場面とほぼ同じ動作だったため書き直した', 'info'); scenarios[j].prediction_prompt = again.prediction_prompt; scenarios[j].scenario_description = again.scenario_description; }
         else sceneNotes.add(captureId, String.fromCharCode(65 + j), '別の場面とほぼ同じ動作のまま（書き直しに失敗）', 'warn');
       }
-      for (const s of scenarios) if (!s.skipped && s.prediction_prompt) rememberToneAction(s.prediction_prompt);
+      // Per-scene history gets the FINAL (Tone-enforced) plan too, so the next capture's family ban sees what was really shown.
+      scenarios.forEach((s, i) => { if (!s.skipped && s.prediction_prompt) { rememberToneAction(s.prediction_prompt); rememberSceneAction(i, s.prediction_prompt, captureKeyOf(image)); } });
       const livePlans = () => scenarios.filter((s) => !s.skipped).map((s) => s.prediction_prompt);
       if (livePlans().length >= 2 && plansNearIdentical(livePlans())) {
         sceneNotes.add(captureId, 'A', '3場面の計画がほぼ同じだったため、計画を1回やり直した', 'warn');
@@ -1966,6 +2017,7 @@ const m=/^data:image\/[a-z]+;base64,(.+)$/i.exec(imageDataUrl);const small=m?'da
           scenarios.forEach((s, i) => {
             if (s.skipped) return;
             if (first) { first = false; return; }
+            if (directionAt(i) || intentAt(i)) return;
             if (/^the person\b/i.test(String(s.prediction_prompt ?? ''))) {
               const safe = backViewFallback(i, sceneDistances[i] ?? null, backActor(), people.length > 1);
               s.prediction_prompt = safe.prediction_prompt; s.scenario_description = safe.scenario_description;
@@ -1996,6 +2048,11 @@ const m=/^data:image\/[a-z]+;base64,(.+)$/i.exec(imageDataUrl);const small=m?'da
         }
         if (Object.keys(ex).length) evt.extras = ex;
       }
+      // Caption "air" (空気感): the place + atmosphere phrase goes after the time span once Tone enforcement and the fallbacks above have settled
+      // the text (they rewrite captions). Operator-extras captions are templates and keep their own text.
+      const withCaptionSetting = (i: number, text: string): string =>
+        vlmTrace.captionSetting && text && !vlmTrace.captionSettingSkip?.includes(i) ? insertCaptionSetting(text, vlmTrace.captionSetting) : text;
+      scenarios.forEach((s, i) => { if (!s.skipped) s.scenario_description = withCaptionSetting(i, s.scenario_description); });
       archive?.setVlm({
         promptFull: vlmTrace.promptFull ?? null,
         rawResponse: vlmTrace.rawResponse ?? null,
@@ -2123,7 +2180,9 @@ const m=/^data:image\/[a-z]+;base64,(.+)$/i.exec(imageDataUrl);const small=m?'da
       }
       if (!explicitRefs.length && !drawFromBehind && !unoccupied && people.length) {
         const size=imageSize(decodeImageDataUrl(image).buffer);
-        const heads=size ? people.slice(0,2).map(p=>headCropFor(p.headBox,size.width,size.height)) : [];
+        // 2026-11-06 17:5x: no face reference for a close-up head (> EXTREME_CLOSE_UP_HEAD of the frame): the face is already large in
+        // image1, and the crop scaled to the canvas height worked as a zoomed-in layout (45 % of such outputs zoomed in, 0-2 % without).
+        const heads=size ? people.slice(0,2).filter(p=>!isExtremeCloseUp([p])).map(p=>headCropFor(p.headBox,size.width,size.height)) : [];
         const visibleHeads=heads.filter((h): h is NonNullable<typeof h> => !!h);
         referencePersonImage=undefined;referenceCrop=null;
         refImages=visibleHeads.map(()=>image);referenceCrops=visibleHeads;
@@ -2220,8 +2279,10 @@ const m=/^data:image\/[a-z]+;base64,(.+)$/i.exec(imageDataUrl);const small=m?'da
         const assetOnly=sceneMode==='asset_only';
         const scenario=assetOnly?{...scenarios[index],prediction_prompt:'Preserve original people and place the supplied image element only in its configured target area.',scenario_description:'指定位置に画像要素を合成する。'}:scenarios[index];
         if(assetOnly)scenarios[index]=scenario;
+        // Clothes in the plan must be the clothes in this photo (an old visitor's "maroon sweater" re-dressed the person, 2026-11-05).
+        if(!assetOnly&&people.length>0){const aligned=alignClothes(scenario.prediction_prompt,people.map((p)=>String(p.clothes??'')));if(aligned!==scenario.prediction_prompt){console.log(`[clothes] ${captureId} ${sceneKey}: ${scenario.prediction_prompt} -> ${aligned}`);scenario.prediction_prompt=aligned;}}
         // Last guard before the edit instruction is composed: a back view never gets a plan about eyes / gaze / face.
-        if(!assetOnly&&people.some((p)=>p.facing==='away')&&backViewForbiddenHit(scenario.prediction_prompt)){const safe=backViewFallback(index,sceneDistances[index]??null,backActor(),people.length>1);scenario.prediction_prompt=safe.prediction_prompt;scenario.scenario_description=safe.scenario_description;sceneNotes.add(captureId,String.fromCharCode(65+index),'後ろ向きの人物に目・視線・顔の指示が残っていたため、生成直前に腕・上半身の動作へ差し替えた','warn');}
+        if(!assetOnly&&!directionAt(index)&&people.some((p)=>p.facing==='away')&&backViewForbiddenHit(scenario.prediction_prompt)){const safe=backViewFallback(index,sceneDistances[index]??null,backActor(),people.length>1);scenario.prediction_prompt=safe.prediction_prompt;scenario.scenario_description=withCaptionSetting(index,safe.scenario_description);sceneNotes.add(captureId,String.fromCharCode(65+index),'後ろ向きの人物に目・視線・顔の指示が残っていたため、生成直前に腕・上半身の動作へ差し替えた','warn');}
         const label = `Gen_${String.fromCharCode(97 + index)}`;
 
         const imageTrace: ImageTrace = {};
@@ -2232,6 +2293,13 @@ const m=/^data:image\/[a-z]+;base64,(.+)$/i.exec(imageDataUrl);const small=m?'da
         const legacyPeople=scenarioPeoplePolicy(sceneMode,people.length||detector.count||0,sceneUnoccupied,drawFromBehind&&!sceneUnoccupied);
         const sceneDrawFromBehind=sceneCast?false:legacyPeople.drawFromBehind;
         const expectedPeople=sceneCast?sceneCast.cast.expectedSceneTotal:legacyPeople.expectedPeople;
+        // 2026-11-08 crowd: describePeople lists at most 4 people, so in a crowd (~9 people) expectedPeople was 4 and the CPU
+        // detector vetoed every faithful image ("expected 4, found 6"; nothing published for 45 min). The extra-person veto now
+        // compares the detector with its own count on NOW (plus explicitly added people), never with the capped description.
+        const sourceDetected=!sceneUnoccupied&&!sceneDrawFromBehind?(sourcePeopleDetection?.count??0):0;
+        // 2026-11-08 user: 「人数テスト切って」. Count/identity checks are off unless PEOPLE_COUNT_CHECK=on; the detector never vetoes.
+        const detectorExpected=peopleCountCheck()?Math.max(expectedPeople,sourceDetected+Math.max(0,expectedPeople-people.length)):Number.POSITIVE_INFINITY;
+        const crowdScene=sourceDetected>people.length&&people.length>=4;
         const sceneReference=sceneCast?undefined:sceneUnoccupied?undefined:referencePersonImage;
         const sceneRefs=sceneCast?sceneCast.referenceImages:sceneUnoccupied?[]:refImages;
         const sceneReferenceCrops=sceneCast?sceneCast.referenceCrops:referenceCrops;
@@ -2254,13 +2322,15 @@ const m=/^data:image\/[a-z]+;base64,(.+)$/i.exec(imageDataUrl);const small=m?'da
         }
         const sceneImageModel=backends.image==='gemini'?GEMINI_IMAGE_MODEL:isTurboEngine(selection.engine)?imageModelUsed:`qwen-image-edit (${process.env.COMFYUI_GGUF==='true'?comfyConfig.models.ggufUnet:comfyConfig.models.unet})`;
 
+        let nowFaceBoxes: Promise<WorkerFaceBox[] | null> | undefined;
         const nowFaces: Promise<number | null> = people.some((p) => p.facing === 'away') ? countFacesWithWorker(image) : Promise.resolve(null);
         const runUnique = async () => generateUniquePeople({
           lookNote: recentLook?.hair || recentLook?.clothes ? `Hair: ${recentLook?.hair ?? ''}. Clothes: ${recentLook?.clothes ?? ''}.` : undefined,
           sizeAnchor: behindViewRetryAnchor(resolveScenePresence(sceneParams, count)[index], vlmTrace.guard?.scene ?? scenarios[0]?.scene_now),
-          plannedAction: actionIsCheckable(scenario.prediction_prompt, people.some((p) => p.facing === 'away') || recentPersonScene) ? scenario.prediction_prompt : undefined,
+          plannedAction: actionIsCheckable(scenario.prediction_prompt, actionBackView(scenario.prediction_prompt, people, recentPersonScene)) ? scenario.prediction_prompt : undefined,
           generate: async (attempt, correction) => generateImage({
           originalImageDataUrl: sceneInput?.imageDataUrl??image,
+          operatorDirection: directionAt(index),
           scenarioElementInstruction:scenarioElementInstruction(scenarioControl,sceneKey as ScenarioSceneKey),
           assetOnlyInstruction:assetOnly?assetOnlyEditInstruction():undefined,
           assetOnlyFrame:assetOnly?{rawImageDataUrl:image,protectedCoreMaskDataUrl:sceneInput?.protectedCoreMaskDataUrl??'',rectangles:sceneInput?.editRectangles??[]}:undefined,
@@ -2296,10 +2366,12 @@ const m=/^data:image\/[a-z]+;base64,(.+)$/i.exec(imageDataUrl);const small=m?'da
           inspect: async candidate => {
             // missing_belongings: objects the source scene lists on its furniture must stay visible (same inspection call).
             const belongings = inspectionBelongings(vlmTrace.guard?.scene ?? scenarios[0]?.scene_now, { action: scenario.prediction_prompt, people, belongings: vlmTrace.guard?.belongings });
-            const detection = await detectPeople(candidate, signal);
-            const backViewVerdict = await inspectCountedImage({detection,expectedPeople,sourceActors:countSourceActors,
+            // 2026-11-12 added_person: the NOW frame and its person boxes go along, so the detector also reports how much each new box changed.
+            const addedCheck = !!sourcePeopleDetection && !sceneUnoccupied && !sceneDrawFromBehind;
+            const detection = await detectPeople(candidate, signal, addedCheck ? { image, boxes: sourcePeopleDetection!.persons.map(p => p.box) } : undefined);
+            const backViewVerdict = await inspectCountedImage({detection,expectedPeople,detectorExpected,sourceActors:countSourceActors,
               allowPartOverlap:!sceneCast&&selection.engine==='qwen21-turbo'&&!assetOnly&&!sceneDrawFromBehind&&expectedPeople===1&&people.length===1,
-              inspect:()=>sceneCast?inspectAndCaptionWithReferences(image,candidate,people,sceneCast.references,sceneDistances[index],signal,sceneCast.sourceIdentityImages,belongings,actionIsCheckable(scenario.prediction_prompt, people.some((p) => p.facing === 'away') || recentPersonScene) ? scenario.prediction_prompt : undefined):inspectAndCaption(sceneDrawFromBehind && sceneReference ? sceneReference : image, candidate, expectedPeople, sceneDistances[index], people, signal, image, belongings, scenario.prediction_prompt, actionIsCheckable(scenario.prediction_prompt, people.some((p) => p.facing === 'away') || recentPersonScene), people.length === 0 && !sceneUnoccupied && (recentLook?.hair || recentLook?.clothes) ? { hair: recentLook?.hair, clothes: recentLook?.clothes } : undefined)});
+              inspect:()=>sceneCast?inspectAndCaptionWithReferences(image,candidate,people,sceneCast.references,sceneDistances[index],signal,sceneCast.sourceIdentityImages,belongings,actionIsCheckable(scenario.prediction_prompt, actionBackView(scenario.prediction_prompt, people, recentPersonScene)) ? scenario.prediction_prompt : undefined):inspectAndCaption(sceneDrawFromBehind && sceneReference ? sceneReference : image, candidate, expectedPeople, sceneDistances[index], people, signal, image, belongings, scenario.prediction_prompt, actionIsCheckable(scenario.prediction_prompt, actionBackView(scenario.prediction_prompt, people, recentPersonScene)), people.length === 0 && !sceneUnoccupied && (recentLook?.hair || recentLook?.clothes) ? { hair: recentLook?.hair, clothes: recentLook?.clothes } : undefined)});
             // Mechanical back-view check: a faceless (back view) original must not get a face in the output.
             // Identity (who is who) cannot be judged from behind: a back view is not rejected for it when the count is right.
             let judged: any = backViewVerdict;
@@ -2313,14 +2385,44 @@ const m=/^data:image\/[a-z]+;base64,(.+)$/i.exec(imageDataUrl);const small=m?'da
               sceneNotes.add(captureId, sceneKey.slice(-1).toUpperCase(), `同一性の判定が合わなかった（outputToSource=${JSON.stringify(judged.outputToSource)}）が、人数は合い重複も無いため却下しない`, 'warn');
               judged = { ...judged, ok: true, reason: 'identity not judged for a back view' };
             }
+            // Crowd (more people in NOW than the 4 the description can list): the VLM's per-person mapping cannot match a capped
+            // source list, so a mapping-only mismatch is a warn. The count is held by the CPU detector against NOW (no added
+            // person passes), and every other defect (body, framing, hands, duplicates, face on back) still rejects.
+            if (crowdScene && judged?.ok === false && !judged.defect && !otherDefect && detection.count <= detectorExpected
+              && /identity or uniqueness mismatch|main people/.test(String(judged.reason ?? '')) && new Set(mapped).size === mapped.length) {
+              sceneNotes.add(captureId, sceneKey.slice(-1).toUpperCase(), `人が多い場面（NOW ${sourceDetected}人）: 人数は CPU の人検出で NOW と比べて確認（${detection.count}人）。個人ごとの照合は省略`, 'warn');
+              judged = { ...judged, ok: true, reason: `crowd: ${detection.count} people detected, NOW ${sourceDetected}; per-person mapping not judged` };
+            }
+            // Count test off (default): a rejection made only of the people count / identity mapping is a warn. Rejections with a
+            // defect code (wrong_person, incoherent_body, framing_drift, extra_hand, face_on_back_view, person_moved/resized …) stay.
+            if (!peopleCountCheck() && judged?.ok === false && !judged.defect && !otherDefect
+              && /identity or uniqueness mismatch|main people|Person count|did not list|CPU detector/.test(String(judged.reason ?? ''))) {
+              sceneNotes.add(captureId, sceneKey.slice(-1).toUpperCase(), `人数テストは切ってある（検出 ${detection.count}人 / 想定 ${expectedPeople}人）。却下しない`, 'warn');
+              judged = { ...judged, ok: true, reason: `people count check off: ${String(judged.reason ?? '').slice(0, 160)}` };
+            }
+            // added_person (2026-11-12 QA: a stranger at the back desk, one person split into two): deterministic, independent of the
+            // switched-off VLM count test. Only for scenes whose NOW people were detected (empty-room recent-person scenes are excluded).
+            if (judged?.ok === true && addedCheck) {
+              const added = addedPersonVerdict(detection, sourcePeopleDetection!.count, expectedPeople - people.length);
+              if (added) {
+                sceneNotes.add(captureId, sceneKey.slice(-1).toUpperCase(), `NOWにいない人物が描かれた（${added.reason}）→ 作り直し`, 'warn');
+                judged = added;
+              }
+            }
             // Position / size check (NOW has people): the single person must stay where they are and as big as they are in NOW.
             if (judged?.ok === true && people.length === 1 && expectedPeople === 1 && sourcePeopleDetection?.persons?.length === 1 && Array.isArray((detection as any)?.persons) && (detection as any).persons.length === 1) {
               try {
                 const sd = imageSize(decodeImageDataUrl(image).buffer), od = imageSize(decodeImageDataUrl(candidate).buffer);
-                const why = sd && od ? personFrameShift(sourcePeopleDetection.persons[0].box, sd, (detection as any).persons[0].box, od) : null;
-                if (why) {
-                  sceneNotes.add(captureId, sceneKey.slice(-1).toUpperCase(), `人物の位置・大きさがNOWと違う（${why}）→ 作り直し`, 'warn');
-                  judged = { ...judged, ok: false, defect: 'person_moved', reason: `person_moved: ${why}` };
+                // 2026-11-06 person_resized: spans <= 5 min pin the size (face box when one face is seen in both) and place tightly.
+                const span = Math.abs(sceneDistances[index] ?? 0);
+                const faces = span <= PERSON_RESIZE_LIMITS.medium.maxSpanSec ? { source: await (nowFaceBoxes ??= faceBoxesWithWorker(image)), output: await faceBoxesWithWorker(candidate) } : undefined;
+                const moved = sd && od ? personResize(sourcePeopleDetection.persons[0].box, sd, (detection as any).persons[0].box, od, span, faces) : null;
+                // 2026-11-08 user: 「最近失敗した検査全部OFFして」: person_resized is a note only (person_moved still rebuilds).
+                if (moved && moved.defect === 'person_resized') {
+                  sceneNotes.add(captureId, sceneKey.slice(-1).toUpperCase(), `人物の大きさがNOWと違う（${moved.why}）が、検査は切ってあるため出す`, 'warn');
+                } else if (moved) {
+                  sceneNotes.add(captureId, sceneKey.slice(-1).toUpperCase(), `人物の位置・大きさがNOWと違う（${moved.why}）→ 作り直し`, 'warn');
+                  judged = { ...judged, ok: false, defect: moved.defect, reason: `${moved.defect}: ${moved.why}` };
                 }
               } catch { /* geometry is best effort */ }
             }
@@ -2335,7 +2437,7 @@ const m=/^data:image\/[a-z]+;base64,(.+)$/i.exec(imageDataUrl);const small=m?'da
                 judged = { ...judged, ok: false, defect: 'person_too_large', reason: `person_too_large: the person fills ${Math.round(tallest * 100)}% of the frame height (limit ${Math.round(cap * 100)}% at Presence ${presenceHere.toFixed(2)})` };
               }
             }
-            return people.some((p) => p.facing === 'away') && !sceneCast ? withBackViewFace(judged, nowFaces, candidate) : judged;
+            return people.some((p) => p.facing === 'away') && !sceneCast && !directionAt(index) ? withBackViewFace(judged, nowFaces, candidate) : judged;
           },
           rejected: (candidate, verdict, attempt) => {
             sceneNotes.add(captureId, sceneKey, `${attempt}回目の画像を検査で不合格: ${verdict.ok===null?'判定不能 ':''}${String(verdict.reason??'').slice(0,240)}`, verdict.ok===null?'warn':'warn');
@@ -2359,22 +2461,57 @@ const m=/^data:image\/[a-z]+;base64,(.+)$/i.exec(imageDataUrl);const small=m?'da
           // (2026-10-19 L003: one missing_belongings rejection used to fail the whole capture). Occupied scenes unchanged.
           maxAttempts:isTest&&req.body?.automaticImageRetries===false?1:(unoccupied||sceneUnoccupied||sceneDrawFromBehind)?2:isTurboEngine(selection.engine)?1:2,
           expectedPeople,
-          onExhausted:'skip',
+          onExhausted:'skip',publishWhenUnavailable:true,
+          // Issue 9: the NOW frame returned unedited (empty room, no edit) is published as is: no inspection, no rejected archive.
+          unedited: candidate => imageTrace.noEdit === true || sameImageBytes(candidate, image),
+          // 2026-11-06: a no-change scene (Tone < 0.15) shows NOW on its FIRST framing_drift rejection (below); no retry.
+          noRetry: verdict => verdict.defect === 'framing_drift' && toneAt(sceneParams, index) < 0.15 && !assetOnly && !!image,
+          // held_object_mismatch: one retry only when the scene has an operator direction (sceneExtras = continuous / oneShot / scenario row).
+          retryHeldObject: !!String((sceneExtras as Record<string, string | undefined>)[sceneKey] ?? '').trim(),
+          // 2026-11-06: a clean zoom/shift re-composition (close-up pulled back) is warped back onto the NOW framing before the
+          // inspection (framingRealign.ts); the realigned PNG is inspected and published, the original goes to the rejected archive.
+          realign: assetOnly || !image ? undefined : async candidate => {
+            imageTrace.framingRealign = undefined;
+            const outcome = await realignCandidate(image, candidate, { signal });
+            if (outcome.status === 'not_needed' || outcome.status === 'unavailable') return null;
+            const sceneLetter = String.fromCharCode(65 + index);
+            // Not realignable / still drifting: the normal framing_drift rejection archives the image (rejected callback).
+            if (outcome.status === 'failed') { imageTrace.framingRealign = realignTrace(outcome); console.warn(`[integrity] realign ${captureId} ${sceneKey} not applied: ${outcome.drift}; ${outcome.why}`); return null; }
+            let originalFile: string | undefined;
+            try {
+              const dir = path.join(archiveRootDir(), 'rejected', captureId.replace(/[^a-zA-Z0-9_-]/g, '_'));
+              fs.mkdirSync(dir, { recursive: true });
+              originalFile = `${sceneKey}-unaligned-${Date.now()}.png`;
+              fs.writeFileSync(path.join(dir, originalFile), decodeImageDataUrl(candidate).buffer);
+              fs.appendFileSync(path.join(dir, 'integrity.jsonl'), JSON.stringify({ time: new Date().toISOString(), sceneKey, framingRealign: realignTrace(outcome), file: originalFile }) + '\n');
+            } catch { originalFile = undefined; }
+            imageTrace.framingRealign = { ...realignTrace(outcome), ...(originalFile ? { originalFile } : {}) };
+            sceneNotes.add(captureId, sceneLetter, outcome.note, 'info');
+            console.warn(`[integrity] realigned ${captureId} ${sceneKey}: ${outcome.drift} -> scale ${outcome.after.scale} dx ${outcome.after.dx} dy ${outcome.after.dy}`);
+            return outcome.image;
+          },
         });
         let generated = await runUnique();
+        if (!('defect' in generated) && generated.unedited) sceneNotes.add(captureId, String.fromCharCode(65 + index), imageTrace.noEdit === true || people.length === 0 ? '無人の部屋: 編集なし（検査を省略）' : '編集なし: NOWと同じ画像のため検査を省略', 'info');
         // A CALM scene (Tone < 0.15, "nothing changes") that only failed the framing check is published as the NOW frame itself:
         // nothing changes, so the photo is the picture, and the screen is not left on a minutes-old image.
         if ('defect' in generated && ((generated.defect === 'framing_drift' && toneAt(sceneParams, index) < 0.15) || people.length === 0) && !assetOnly && image) {
-          sceneNotes.add(captureId, String.fromCharCode(65 + index), generated.defect === 'framing_drift' && people.length > 0 ? '構図ずれ(framing_drift)で却下が続いたため、Tone 0(変化なし)なので元の画像(NOW)をそのまま出した' : `無人の部屋の場面が検査で不合格（${generated.defect}）のまま続いたため、画面が古いままにならないよう元の画像(NOW=無人の部屋)を出した（人が出ないのも自然）`, 'info');
+          sceneNotes.add(captureId, String.fromCharCode(65 + index), generated.defect === 'framing_drift' && toneAt(sceneParams, index) < 0.15 ? '変化なしの場面: 構図ずれのため NOW を表示' : `無人の部屋の場面が検査で不合格（${generated.defect}）のまま続いたため、画面が古いままにならないよう元の画像(NOW=無人の部屋)を出した（人が出ないのも自然）`, 'info');
           generated = { image, verdict: { ...(generated.verdict as any), ok: true }, attempts: generated.attempts } as any;
         }
         // 2026-10-21: two rejections of the same scene must not leave the screen stale: one more try with a safe in-place arm /
         // upper-body action (never for the plans the operator wrote: scenario rows keep their own action).
-        if ('defect' in generated && generated.defect !== 'inspection_unavailable' && !assetOnly && people.length > 0) {
+        const operatorDirection = String((sceneExtras as Record<string, string | undefined>)[sceneKey] ?? '').trim();
+        if ('defect' in generated && generated.defect !== 'inspection_unavailable' && !assetOnly && people.length > 0 && operatorDirection) {
+          // 2026-11-05: a scene with a MAIN / scenario instruction keeps its action; it is only drawn once more (new seed).
+          const before = generated.defect;
+          sceneNotes.add(captureId, String.fromCharCode(65 + index), `検査で不合格（${before}）だったため、指示の動作のままもう一度作る`, 'warn');
+          generated = await runUnique();
+        } else if ('defect' in generated && generated.defect !== 'inspection_unavailable' && !assetOnly && people.length > 0) {
           const safe = backViewFallback(index + 1, sceneDistances[index] ?? null, backActor(), people.length > 1);
           const before = generated.defect;
           scenario.prediction_prompt = safe.prediction_prompt.replace(/, with their back to the camera\./, people.some((p) => p.facing === 'away') ? ', with their back to the camera.' : '.');
-          scenario.scenario_description = safe.scenario_description;
+          scenario.scenario_description = withCaptionSetting(index, safe.scenario_description);
           sceneNotes.add(captureId, String.fromCharCode(65 + index), `検査で不合格（${before}）が続いたため、安全な腕・上半身の動作に差し替えてもう一度作る`, 'warn');
           generated = await runUnique();
         }
@@ -2393,7 +2530,7 @@ const m=/^data:image\/[a-z]+;base64,(.+)$/i.exec(imageDataUrl);const small=m?'da
         const dataUrl = generated.image;
         {const fr=(generated.verdict as any)?.observationFacts?.framing;if(fr&&(fr.status!=='aligned'&&fr.status!=='no-alignment'?true:(Math.abs((fr.scale??1)-1)>0.03||Math.abs(fr.dx??0)>0.02||Math.abs(fr.dy??0)>0.02)))sceneNotes.add(captureId,String.fromCharCode(65+index),`構図の検査: ${fr.status==='aligned'?`枠がややずれた（拡大率${(fr.scale??1).toFixed(3)} / dx ${(fr.dx??0).toFixed(3)} / dy ${(fr.dy??0).toFixed(3)}）`:`枠のずれ検査ができなかった（${fr.status}）`}`,'warn');}
         {const bc=((generated.verdict as any)?.observationFacts?.people??[]).map((p:any)=>p.bodyCoherent);if(bc.length)sceneNotes.add(captureId,String.fromCharCode(65+index),`検査(VLM)の体の整合 bodyCoherent: ${bc.map((v:any)=>v===true?'OK':v===false?'NG':'未回答').join(' / ')}`,'info');}
-        if ((generated.verdict as any)?.actionNotShown) sceneNotes.add(captureId, String.fromCharCode(65 + index), '計画した動作が画像で確認できなかった（却下・作り直しはせず、字幕は計画のまま公開）', 'warn');
+        if ((generated.verdict as any)?.actionNotShown && !generated.heldObjectMismatch) sceneNotes.add(captureId, String.fromCharCode(65 + index), '計画した動作が画像で確認できなかった（却下・作り直しはせず、字幕は計画のまま公開）', 'warn');
         {const missing=(generated.verdict as any)?.observationFacts?.belongings?.missing;if(Array.isArray(missing)&&missing.length)sceneNotes.add(captureId,String.fromCharCode(65+index),`持ち物が見えなくなった（却下せず公開）: ${missing.join('、')}`,'warn');}
         const executedImageModel=imageTrace.assetOnlyExecution?.modelExecuted===false?'cpu asset composition (no image model executed)':sceneImageModel;
         ensureActive();
@@ -2401,12 +2538,39 @@ const m=/^data:image\/[a-z]+;base64,(.+)$/i.exec(imageDataUrl);const small=m?'da
         // User specification: subtitles show the generation instruction, not a post-generation observation.
         // Exception (2026-10-21): the planned action was not drawn even after the rebuild; the subtitle then states what is visible.
         let plannedDescription = scenario.scenario_description;
+        // 2026-11-06 17:17:54 C (operator: 「これDescriptionと画像があってないよ」): the caption must match the image. When the planned
+        // action is still not drawn, the actor's visible action is described from the published image and translated (observedAction.ts).
+        let actionCaption: string | null = null;
         if (generated.actionMismatch) {
-          // The observation sentence is not a caption (it reads "2人の人物が写っている…"): the plan caption stays, MAIN gets a warn.
-          sceneNotes.add(captureId, sceneKey, '計画の動作が画像に描かれなかった（字幕は計画のまま・要確認）', 'warn');
-          console.warn(`[integrity] ${sceneKey} planned action not visible after rebuild; published with the plan caption (${captureId})`);
+          const dist = sceneDistances[index] ?? 30;
+          try {
+            const en = await describeActorAction(dataUrl, uniqueActionPerson(scenario.prediction_prompt, people), { signal });
+            if (en) {
+              const [t] = await translateDisplayTextToJapanese([{ ...scenario, scenario_description: withEnglishSpan(en, dist) }], signal);
+              const ja = typeof t?.scenario_description === 'string' ? t.scenario_description : '';
+              if (!t?.skipped && /[぀-ヿ一-鿿]/.test(ja) && !/[A-Za-z]{4,}/.test(ja)) actionCaption = withCaptionSetting(index, isPastDistance(dist) ? pastJapaneseText(withJapaneseSpan(ja, dist)) : withJapaneseSpan(ja, dist));
+            }
+          } catch (error) { if (signal?.aborted) throw error; }
+          sceneNotes.add(captureId, sceneKey, actionCaption ? `計画の動作が画像に描かれなかったため、字幕を画像の様子に合わせた（計画: ${plannedDescription}）` : '計画の動作が画像に描かれなかった（画像の様子を文にできず、字幕は計画のまま・要確認）', 'warn');
+          console.warn(`[integrity] ${sceneKey} planned action not visible after rebuild; ${actionCaption ? 'caption rewritten to the visible action' : 'plan caption kept (description failed)'} (${captureId})`);
         }
-        scenario.scenario_description = plannedDescription;
+        // 2026-11-06 (user rule): the held object still contradicted the plan after one retry (held_object_mismatch): the image is
+        // published and the caption states the OBSERVED state, translated like every caption (never a template).
+        let heldCaption: string | null = null;
+        if (generated.heldObjectMismatch) {
+          const held = heldObjectMismatch(scenario.prediction_prompt, (generated.verdict as any)?.observationFacts?.people);
+          const dist = sceneDistances[index] ?? 30;
+          if (held) {
+            try {
+              const [t] = await translateDisplayTextToJapanese([{ ...scenario, scenario_description: withEnglishSpan(observedHeldSentence(held), dist) }], signal);
+              const ja = typeof t?.scenario_description === 'string' ? t.scenario_description : '';
+              if (!t?.skipped && /[぀-ヿ一-鿿]/.test(ja) && !/[A-Za-z]{4,}/.test(ja)) heldCaption = withCaptionSetting(index, isPastDistance(dist) ? pastJapaneseText(withJapaneseSpan(ja, dist)) : withJapaneseSpan(ja, dist));
+            } catch (error) { if (signal?.aborted) throw error; }
+          }
+          sceneNotes.add(captureId, String.fromCharCode(65 + index), heldCaption ? `動作と絵が一致しないため字幕を観察に合わせた（計画: ${plannedDescription}）` : '動作と絵が一致しない（持っている物）が、観察の字幕を作れなかったため字幕は計画のまま', 'warn');
+          console.warn(`[integrity] ${sceneKey} held object contradicts the plan after the retry; ${heldCaption ? 'caption rewritten to the observed state' : 'plan caption kept (translation failed)'} (${captureId})`);
+        }
+        scenario.scenario_description = heldCaption ?? actionCaption ?? plannedDescription;
         ensureActive();
         const { buffer, extension } = decodeImageDataUrl(dataUrl);
         const savedImageAsset = saveImageAsset(
@@ -2428,7 +2592,7 @@ const m=/^data:image\/[a-z]+;base64,(.+)$/i.exec(imageDataUrl);const small=m?'da
             predictionPrompt: scenario.prediction_prompt,
             scenarioDescription: scenario.scenario_description,
             plannedDescription,
-            displayDescriptionSource: "generation-instruction",
+            displayDescriptionSource: heldCaption ? "observed-held-object" : actionCaption ? "observed-action" : "generation-instruction",
             imagePromptFull: imageTrace.editInstruction ?? null,
             sceneExtra: (sceneExtras as Record<string, string | undefined>)[sceneKey] ?? null,
             sceneExtraReflected: vlmTrace.guard?.extras?.[sceneKey]?.reflected ?? null,
@@ -2446,6 +2610,7 @@ const m=/^data:image\/[a-z]+;base64,(.+)$/i.exec(imageDataUrl);const small=m?'da
             sourceFrameRestoration:imageTrace.sourceFrameRestoration,
             assetOnlyExecution:imageTrace.assetOnlyExecution,
             turboCandidate:imageTrace.turboCandidate,
+            framingRealign:imageTrace.framingRealign,
             localImageEngine:selection.engine,
             turboFullFrameReason:selection.fullFrameReason,
             scenarioInput:sceneInput?{imageSha256:sceneInput.imageSha256,file:sceneInputPath?path.basename(sceneInputPath):null,mode:sceneMode??'legacy',protectedCoreMaskSha256:sceneInput.protectedCoreMaskSha256,protectedCorePixels:sceneInput.protectedCorePixels,editRectangles:editRegion?.rectangles??null,targets:sceneInput.targets,rawNowSha256:scenarioPrepared?.composition.sourceSha256}:undefined,
@@ -2630,6 +2795,9 @@ const m=/^data:image\/[a-z]+;base64,(.+)$/i.exec(imageDataUrl);const small=m?'da
       outputMapping:browserOutputs?createOperatorScenarioOutputs(browserOutputs,{warn:(message)=>{console.warn(`[mapping] ${new Date().toISOString()} ${message}`);operatorWarnings.push('mapping',message);}}):undefined,
       readOutputIds:browserOutputs?async()=>(await browserOutputs.configuration()).outputs.map((o:any)=>o.id):undefined,
       checkPersonReferences:async ids=>{if(!personReferenceAssets)throw Error('Private person reference service is unavailable');return (await personReferenceAssets.metadata(ids)).missingIds;},
+      resolveReferenceNames:async names=>{if(!listUploadedAssets)throw Error('Reference image store is unavailable');return resolveReferenceNames(await listUploadedAssets(),names);},
+      registerReferenceImage:async input=>{if(!importUploadedAsset)throw Error('Reference image store is unavailable');return (await importUploadedAsset({...input,reuse:true})).id;},
+      listReferenceNames:async()=>{if(!listUploadedAssets)throw Error('Reference image store is unavailable');return referenceNameList(await listUploadedAssets());},
       readCost:()=>costTracker.update(),
       latestOutcome:()=>captureEvents.readAll().filter(row=>row.browserFollow&&['completed','failed','cancelled'].includes(row.result)).sort((a,b)=>Date.parse(b.startedAt)-Date.parse(a.startedAt))[0],
       recordFrame:body=>new Promise((resolve,reject)=>{let status=200;const response:any={status:(value:number)=>{status=value;return response;},json:(value:any)=>{if(status>=400)reject(Error(value.error??'record failed'));else resolve(value);return response;}};handleRecordFrame({body},response);}),
@@ -2800,6 +2968,8 @@ const m=/^data:image\/[a-z]+;base64,(.+)$/i.exec(imageDataUrl);const small=m?'da
       `TouchDesigner control listener: ${touchDesignerControlUdpEnabled ? `udp://${touchDesignerControlUdpHost}:${touchDesignerControlUdpPort}` : 'disabled'}`
     );
     console.log(`Generation backend: ${GENERATION_BACKEND}`);
+    // Restarts a silently dead local ComfyUI :8001 (it was down 2026-11-08 17:23 .. 11-11 19:19).
+    startComfyWatchdog();
     // Lets TD's capture controller (re)start its heartbeat when the server comes up.
     sendToTouchDesigner({ type: 'server.ready', startedAt: new Date().toISOString() }, 'server.ready');
     // Show the running cost right away (TD's display is empty after a TD restart).

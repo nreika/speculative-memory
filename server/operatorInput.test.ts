@@ -39,6 +39,15 @@ test('live frame accepts confirmed contract but rejects stale, future and replay
  for(const mutate of [(f:any)=>f.sourceParams.capturedAt=new Date(now-2001).toISOString(),(f:any)=>f.sourceParams.capturedAt=new Date(now+2001).toISOString(),(f:any)=>f.sourceParams.test=true,(f:any)=>f.state.sourceScope='other',(f:any)=>f.sourceFrame.id='other']){const f=live();mutate(f);await rejects(client(()=>f).readFrame(),'INVALID_RESPONSE');}
  assert.equal((await client(()=>({kind:'camera',observedAtMs:now,dataUrl})).readPreview()).kind,'camera');
 });
+test('aux frame (second laptop camera): fixed path with cameraIndex, image/hash/index agree, up to 10 s old',async()=>{
+ const aux=():any=>({schema:1,cameraIndex:0,capturedAt:new Date(now-4000).toISOString(),image:dataUrl,sha256:sha,width:1,height:1});
+ const urls:string[]=[];const c=client(aux,{fetch:async(url:any)=>{urls.push(String(url));return Response.json(aux());}});
+ const f=await c.readAuxFrame!(0);assert.equal(f.cameraIndex,0);assert.equal(f.sha256,sha);
+ assert.deepEqual(urls.map(u=>{const x=new URL(u);return x.pathname+x.search;}),['/api/input/aux-frame?cameraIndex=0']);
+ for(const mutate of [(f:any)=>f.cameraIndex=1,(f:any)=>f.sha256='a'.repeat(64),(f:any)=>f.width=2,(f:any)=>f.capturedAt=new Date(now-10001).toISOString(),(f:any)=>f.image='data:image/svg+xml;base64,AAAA',(f:any)=>f.schema=2]){const f=aux();mutate(f);await rejects(client(()=>f).readAuxFrame!(0),'INVALID_RESPONSE');}
+ assert.throws(()=>client(aux).readAuxFrame!(4),(e:any)=>e.code==='CONFIGURATION');
+ await assert.rejects(createOperatorInputClient({env,now:()=>now,readToken:async()=>secret,fetch:async()=>new Response('{}',{status:404})}).readAuxFrame!(0),(e:any)=>e.code==='HTTP_REJECTED'&&e.httpStatus===404);
+});
 test('select emits finite validated payload exactly once and accepts naked state',async()=>{
  let calls=0;const c=client(state,{fetch:async(url:any,options:any)=>{calls++;assert.equal(new URL(String(url)).pathname,'/api/input/select');assert.equal(options.method,'POST');assert.equal(new Headers(options.headers).get('x-control-request'),'1');assert.deepEqual(JSON.parse(options.body),{setId:'cycle',requestId:'request_1234'});return Response.json(state());}});
  const result=await c.select({setId:'cycle',requestId:'request_1234'});assert.equal(result.requestId,'request_1234');assert.equal(result.state.inputKind,'test-replay');assert.equal(calls,1);
@@ -103,4 +112,20 @@ test('select forwards cameraIndex only for camera and validates it',async()=>{
 test('preview stream maps upstream 503 to 503 and uses /api/input/preview/stream',async()=>{
  let path='';const res=mockRes();await servePreviewStream(client(()=>({}),{fetch:async(u:any)=>{path=new URL(String(u)).pathname;return new Response('x',{status:503});}}),()=>true,mockReq(),res);
  assert.equal(path,'/api/input/preview/stream');assert.equal(res.code,503);
+});
+
+test('GET timeout is retried once after the delay, then succeeds; select is never retried',async()=>{
+ let calls=0;const c=client(state,{timeoutMs:10,getTimeoutMs:10,retryDelayMs:5,fetch:async()=>{calls++;if(calls===1)return new Promise<Response>(()=>{});return Response.json(live());}});
+ assert.equal((await c.readFrame()).sourceParams.source,'live-camera');assert.equal(calls,2);
+ calls=0;await rejects(client(state,{getTimeoutMs:10,retryDelayMs:5,fetch:async()=>{calls++;return new Promise<Response>(()=>{});}}).readState(),'TIMEOUT');assert.equal(calls,2);
+});
+test('stale live frame is retried once and reported as stale, not as malformed data',async()=>{
+ let calls=0;const old=()=>({...live(),sourceParams:{...live().sourceParams,capturedAt:new Date(now-9000).toISOString()}});
+ const c=client(state,{retryDelayMs:5,fetch:async()=>{calls++;return Response.json(calls===1?old():live());}});await c.readFrame();assert.equal(calls,2);
+ await assert.rejects(client(state,{retryDelayMs:5,fetch:async()=>Response.json(old())}).readFrame(),(e:any)=>e.code==='INVALID_RESPONSE'&&/stale/.test(e.message));
+});
+test('idle live-camera replay object is normalised to null and invalid data names its field group',async()=>{
+ const idle=()=>({schema:1,inputKind:'live-camera',replay:{active:false,setId:null,cycle:false,pendingSet:null},history:{},sourceScope:'camera:main',observedAtMs:1});
+ assert.equal((await client(idle).readState()).replay,null);
+ await assert.rejects(client(()=>({...idle(),replay:{active:true,setId:'bogus'}})).readState(),(e:any)=>e.code==='INVALID_RESPONSE'&&/state\.replay/.test(e.message));
 });

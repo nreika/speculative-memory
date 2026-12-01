@@ -41,7 +41,7 @@ test('person references use settings.apply validation (limit, union) and fail on
  assert.deepEqual((await f.state.readSettings()).scenes.a.oneShotPersonReferenceIds,[]);
  assert.deepEqual(await f.settings.stop(),[]);assert.deepEqual((await f.state.readSettings()).scenes.a.continuousPersonReferenceIds,[]);
 }finally{await f.close();}});
-test('validator rejects out-of-range values and unsupported settings',()=>{for(const v of [{settings:{presence:1.1}},{settings:{intervalSec:4}},{settings:{mode:'auto'}},{settings:{scenes:{a:{distanceSec:3601}}}},{settings:{scenarioPreview:true}},{settings:{scenes:{a:{continuous:'x'}}}},{hold:'stop'},{settings:{tone:.1},hold:'pause'},{}]as any[])assert.throws(()=>validateScenarioSettingsChange(v));});
+test('validator rejects out-of-range values and unsupported settings',()=>{for(const v of [{settings:{presence:1.1}},{settings:{intervalSec:4}},{settings:{mode:'auto'}},{settings:{scenes:{a:{distanceSec:86401}}}},{settings:{scenarioPreview:true}},{settings:{scenes:{a:{oneShot:''}}}},{settings:{scenes:{a:{continuous:'x'.repeat(4001)}}}},{hold:'stop'},{settings:{tone:.1},hold:'pause'},{}]as any[])assert.throws(()=>validateScenarioSettingsChange(v));});
 test('runner + state: Live applies at cue time, a failing row is isolated, Stop restores everything it changed',async()=>{const f=await fixture();try{let clock=0;
  const s=createOperatorScenario({now:()=>clock,setLayout:()=>{},generate:async()=>{},settings:f.settings});
  s.load({version:1,id:'S',durationSec:20,loop:false,cues:[{id:'d',atSec:0,settings:{scenes:{a:{distanceSec:10}}}},{id:'refs',atSec:1,settings:{scenes:{c:{continuousPersonReferenceIds:[ref1]}}}},{id:'bad',atSec:2,settings:{scenes:{c:{oneShotPersonReferenceIds:fifteen()}}}},{id:'t',atSec:8,settings:{tone:.3}},{id:'h',atSec:12,hold:'resume'}]},'S.csv');
@@ -72,4 +72,22 @@ test('scenario Stop does not wipe directions the operator typed during the run',
  await f.settings.begin({runId:'rd'});await f.settings.apply({settings:{scenes:{a:{distanceSec:10}}}});
  await f.manual({scenes:{a:{continuous:'Operator direction',oneShot:'Once'}}});
  assert.deepEqual(await f.settings.stop(),[]);const after=(await f.state.snapshot()).settings;assert.equal(after.scenes.a.distanceSec,15);assert.equal(after.scenes.a.continuous,'Operator direction');assert.equal(after.scenes.a.oneShot,'Once');
+}finally{await f.close();}});
+test('live prompt / one_shot / clear_prompt rows land in the MAIN direction fields, consumed one shots are not conflicts, Stop restores continuous',async()=>{const f=await fixture();try{let clock=0;
+ const s=createOperatorScenario({now:()=>clock,setLayout:()=>{},generate:async()=>{},settings:f.settings});
+ s.load({version:1,id:'P',durationSec:20,loop:false,cues:[{id:'p',atSec:0,prompts:{gen_b:'窓を見る'}},{id:'o1',atSec:1,oneShot:{gen_a:'立つ'}},{id:'o2',atSec:2,oneShot:{gen_a:'座る'},prompts:{gen_a:''}},{id:'o3',atSec:3,oneShot:{gen_c:'飲む'}}]},'P.csv');
+ await s.play(false,['A','B','C','NOW']);clock=3;await s.tick();
+ let scenes=(await f.state.readSettings()).scenes;
+ assert.equal(scenes.b.continuous,'窓を見る');assert.equal(scenes.a.continuous,'');assert.equal(scenes.a.oneShot,'立つ\n座る');assert.equal(scenes.c.oneShot,'飲む');
+ // The generation path must not see the same text twice (scenario snapshot carries none of it in a live run).
+ assert.deepEqual(s.captureSnapshot().prompts,{a:'',b:'',c:''});assert.equal(s.status().failedSettings,0);
+ const snap=await f.state.readSettingsSnapshot();assert.equal(await f.state.consumeOneShot({scenes:{a:snap.settings.scenes.a.oneShot},oneShotTokens:snap.oneShotTokens}),true);
+ await s.stop();scenes=(await f.state.readSettings()).scenes;
+ assert.equal(scenes.a.continuous,'Sit');assert.equal(scenes.b.continuous,'');assert.equal(scenes.a.oneShot,'');assert.equal(scenes.c.oneShot,'');assert.equal(s.status().lastSettingsError,'');
+}finally{await f.close();}});
+test('Preview keeps prompt rows out of the MAIN fields',async()=>{const f=await fixture();try{let clock=0;
+ const s=createOperatorScenario({now:()=>clock,setLayout:()=>{},generate:async()=>{},settings:f.settings});
+ s.load({version:1,id:'P',durationSec:20,loop:false,cues:[{id:'o',atSec:0,oneShot:{gen_a:'立つ'}}]},'P.csv');
+ await s.play(true,['A','B','C','NOW']);await s.tick();
+ assert.equal((await f.state.readSettings()).scenes.a.oneShot,'');assert.equal(s.status().prompts.gen_a,'立つ');await s.stop();
 }finally{await f.close();}});

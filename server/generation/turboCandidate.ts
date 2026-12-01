@@ -8,6 +8,7 @@ import {setTimeout as sleep} from 'node:timers/promises';
 import type {QwenEditParams} from './comfyClient';
 import {referenceScaleSize} from './referenceCrop';
 import {detectPeople,classifySingleActorCountAmbiguity,type Detection} from './lightPeopleDetector';
+import {getComfyWatchdog} from './comfyWatchdog';
 
 export type TurboBox = [number,number,number,number];
 export interface TurboSourceActor {id:string;box:TurboBox;attached?:TurboBox[]}
@@ -32,7 +33,7 @@ export function turboCandidateConfig(env:NodeJS.ProcessEnv=process.env):TurboCan
  return {url,python:env.TURBO_CPU_PYTHON!,worker:env.TURBO_CPU_WORKER!,artifactDir:env.TURBO_CANDIDATE_ARTIFACT_DIR!,timeoutMs:300000,pollMs:100};
 }
 type Rpc=(request:Record<string,unknown>,signal?:AbortSignal)=>Promise<any>;
-export interface TurboCandidateDependencies {config?:TurboCandidateConfig;fetch?:typeof fetch;cpu?:Rpc;detect?:(image:string,signal?:AbortSignal)=>Promise<Detection>}
+export interface TurboCandidateDependencies {config?:TurboCandidateConfig;fetch?:typeof fetch;cpu?:Rpc;detect?:(image:string,signal?:AbortSignal)=>Promise<Detection>;/** Hang counter (comfyWatchdog). Production uses the singleton; tests pass their own or get a no-op. */watchdog?:{noteTimeout():void;noteSuccess():void}}
 let worker:ChildProcessWithoutNullStreams|undefined,workerIdentity='',sequence=0;
 const pending=new Map<number,{resolve:(r:any)=>void;reject:(e:Error)=>void;timer:ReturnType<typeof setTimeout>}>();
 function stopWorker(error:Error){const old=worker;worker=undefined;for(const p of pending.values()){clearTimeout(p.timer);p.reject(error);}pending.clear();old?.kill();}
@@ -159,6 +160,7 @@ async function executeTurbo(params:TurboProductionParams,deps:TurboCandidateDepe
 }
 async function run(p:TurboProductionParams,deps:TurboCandidateDependencies,mode:'test'|'production'){
  p.signal?.throwIfAborted();const c=deps.config||turboCandidateConfig(),http=deps.fetch||fetch,rpc=deps.cpu||cpuRpc(c),detect=deps.detect||detectPeople;
+ const watchdog=deps.watchdog??(mode==='production'?getComfyWatchdog():{noteTimeout(){},noteSuccess(){}});
  const fullFrame=mode==='production'&&p.compositionMode==='full-frame';
  const actors=p.sourceActors??[],expectedPeople=p.expectedPeople??0;
  const key=randomUUID(),dir=path.join(c.artifactDir,key);await fs.mkdir(dir,{recursive:true});
@@ -179,7 +181,9 @@ async function run(p:TurboProductionParams,deps:TurboCandidateDependencies,mode:
   const genStart=Date.now();const queued=await json('/prompt',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({prompt:workflow,client_id:key}),signal:AbortSignal.timeout(15000)});
   promptId=queued.prompt_id;if(typeof promptId!=='string')throw Error('Turbo prompt id missing');await record('pending.json',{promptId});let history:any;
   while(Date.now()-genStart<c.timeoutMs){p.signal?.throwIfAborted();history=(await json('/history/'+encodeURIComponent(promptId)))[promptId];if(history?.status?.status_str==='error')throw Error('Turbo Comfy execution failed');if(history?.status?.completed)break;await sleep(c.pollMs,undefined,{signal:p.signal});}
-  if(!history?.status?.completed)throw Error('Turbo generation timeout');await record('history.json',history);
+  // 2026-11-22: this path never told comfyWatchdog about its timeouts, so a hung ComfyUI (GPU 1 %, one job stuck since 06:23)
+  // failed 125 captures in a row without the automatic restart. Count it here; consecutive timeouts restart ComfyUI.
+  if(!history?.status?.completed){watchdog.noteTimeout();throw Error('Turbo generation timeout');}watchdog.noteSuccess();await record('history.json',history);
   const image=history.outputs?.['11']?.images?.[0];if(!image?.filename)throw Error('Turbo completed without output');
   const response=await http(c.url+'/view?'+new URLSearchParams({filename:image.filename,subfolder:image.subfolder||'',type:image.type||'output'}),{signal:p.signal?AbortSignal.any([p.signal,AbortSignal.timeout(15000)]):AbortSignal.timeout(15000)});if(!response.ok)throw Error('Turbo image fetch failed');const nativeBytes=Buffer.from(await response.arrayBuffer());await fs.writeFile(native,nativeBytes,{flag:'wx'});
   const generationMs=Date.now()-genStart;

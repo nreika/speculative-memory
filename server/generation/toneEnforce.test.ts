@@ -30,7 +30,8 @@ test('trailing English in the Japanese line is cut; mixed English inside is refu
 
 test('fallback wording removes weak words so the plan matches a high tone', async () => {
   const { forceToneWording } = await import('./toneEnforce');
-  const r = forceToneWording('too_weak', 'The right hand lifts the lid slightly upward.', '45秒後、右手が蓋をわずかに持ち上げる。');
+  // QUIET band: the word swap is kept when it passes (2026-11-06: LIVELY / BIG always get a whole family action instead).
+  const r = forceToneWording('too_weak', 'The right hand lifts the lid slightly upward.', '45秒後、右手が蓋をわずかに持ち上げる。', { tone: 0.3 });
   assert.equal(r.prediction_prompt, 'The right hand lifts the lid clearly upward.');
   assert.equal(r.scenario_description, '45秒後、右手が蓋を大きく持ち上げる。');
   assert.equal(toneMismatch(1, r.prediction_prompt, r.scenario_description), null);
@@ -127,4 +128,99 @@ test('only clear arm / hand / object / whole-body actions on a front view are ch
   assert.equal(actionIsCheckable('The head tilts slightly to the left, eyes remain focused on the cable.',false),false);
   assert.equal(actionIsCheckable('The person blinks slowly and nods.',false),false);
   assert.equal(actionIsCheckable('The person lifts the bottle with both hands.',true),false);
+});
+
+// 2026-11-06 (HANDOVER §8-7): action families, per-scene history and the 5-capture family ban.
+import { actionFamily, familyRepeats, familySentence, offeredFamilies, rememberSceneAction, recentSceneActions, recentSceneFamilies, resetSceneActionHistory, suggestFamilies, ACTION_FAMILIES, backViewForbiddenHit as bvHit } from './toneEnforce';
+
+test('actionFamily: the overused moves and the everyday families are told apart', () => {
+  assert.equal(actionFamily('The person holds the bottle against their chest.'), 'hold-chest');
+  assert.equal(actionFamily('The person leans forward over the desk.'), 'lean-forward');
+  assert.equal(actionFamily('The person reaches to the side for the folder.'), 'reach-side');
+  assert.equal(actionFamily('The person takes a sip from the bottle.'), 'drink');
+  assert.equal(actionFamily('The person types on the keyboard.'), 'type');
+  assert.equal(actionFamily('The person leans back in the chair.'), 'lean-back');
+  assert.equal(actionFamily('The person rubs the back of the neck.'), 'scratch-head');
+  assert.equal(actionFamily('The person takes off the jacket.'), 'jacket');
+  assert.equal(actionFamily('Something unclassifiable happens.'), 'other');
+  assert.equal(actionFamily("The person's posture remains unchanged; no movement occurs."), 'static');
+  assert.equal(actionFamily('The person on the left (blue shirt, black backpack) turns their head.'), 'head');
+  assert.ok(offeredFamilies(false, 'bottle keyboard jacket chair desk phone bag paper shelf').length >= 12);
+});
+
+test('family ban: a family the same scene letter used in the last 5 captures is rejected; other letters and older captures are not', () => {
+  resetSceneActionHistory();
+  rememberSceneAction(0, 'The person holds the bottle against their chest.', 'c1');
+  rememberSceneAction(1, 'The person leans forward over the desk.', 'c1');
+  assert.deepEqual(familyRepeats(['The person clutches the bottle to the chest.', 'The person types.', 'The person types fast.'], 'c2'),
+    [{ index: 0, family: 'hold-chest', why: 'recent' }, { index: 2, family: 'type', why: 'same_capture' }]);
+  // B's lean-forward does not ban it for A.
+  assert.deepEqual(familyRepeats(['The person leans forward.', 'The person stretches.', 'The person drinks.'], 'c2'), []);
+  // A re-plan of the same capture replaces that capture's entry and does not ban itself.
+  rememberSceneAction(0, 'The person stretches both arms.', 'c2');
+  rememberSceneAction(0, 'The person drinks from the bottle.', 'c2');
+  assert.deepEqual([...recentSceneFamilies(0, 8, 'c2')], ['hold-chest']);
+  for (const c of ['c3', 'c4', 'c5', 'c6', 'c7', 'c8', 'c9', 'c10']) rememberSceneAction(0, 'The person types.', c);
+  assert.ok(!recentSceneFamilies(0).has('hold-chest'), 'older than FAMILY_BAN_CAPTURES (8) captures');
+  for (let k = 0; k < 20; k += 1) rememberSceneAction(2, `The person action number ${k}.`, `x${k}`);
+  assert.equal(recentSceneActions(2).length, 15);
+});
+
+test('suggestFamilies: unused, different per scene; back view never offers face / chest / standing families', () => {
+  resetSceneActionHistory();
+  rememberSceneAction(0, 'The person stretches.', 'c1');
+  const s = suggestFamilies(3, false, 'bottle keyboard chair desk', 'c2');
+  const ids = s.flat().map((f) => f.id);
+  assert.equal(new Set(ids).size, ids.length);
+  assert.ok(!s[0].some((f) => f.id === 'stretch'));
+  const back = suggestFamilies(3, true, 'bottle keyboard chair desk phone shelf jacket bag paper', 'c2', 6).flat();
+  assert.ok(back.every((f) => !['drink', 'rub-eyes', 'phone', 'shelf', 'hold-chest', 'reach-side', 'head'].includes(f.id)));
+  for (const f of ACTION_FAMILIES.filter((x) => x.back)) assert.ok(!bvHit(familySentence(f, 'The person', true, 'jacket bag paper bottle keyboard')), f.id);
+  assert.equal(familySentence(ACTION_FAMILIES.find((f) => f.id === 'drink')!, 'The person in the grey hoodie', false, 'a green bottle'), 'The person in the grey hoodie takes a drink from the bottle, the other hand resting on the desk.');
+  resetSceneActionHistory();
+});
+
+
+// Live 2026-11-06 (camera-1793946539702 A, Tone 1): the weak-word swap published a head-only plan with the posture kept unchanged, and the
+// back-view fallback published the canned "reaches to the side ... takes a visible object".
+import { forceToneWording, toneMismatch as tm2, backViewFallback as bvf, actionFamily as af2 } from './toneEnforce';
+test('Tone >= 0.6: head-only / posture-unchanged plans are too weak; the fallback is a family-pool body action', () => {
+  const live = 'The person in the white shirt clearly turns their head to look at the monitors on the desk while keeping their posture unchanged.';
+  assert.equal(tm2(1, live, '', 30), 'too_weak');
+  assert.equal(tm2(0.65, 'The person picks up the bottle while keeping their posture unchanged.', '', 30), 'too_weak');
+  const weak = 'The person in the white shirt slightly turns their head to look at the monitors on the desk while keeping their posture unchanged.';
+  const f = forceToneWording('too_weak', weak, '30秒後、白いシャツの人物は少し頭を回してモニターを見る。', { tone: 1, seconds: 30, index: 0, objectsText: 'monitor desk chair' });
+  assert.equal(tm2(1, f.prediction_prompt, f.scenario_description, 30), null, f.prediction_prompt);
+  assert.doesNotMatch(f.prediction_prompt, /posture unchanged|turns their head|takes a visible object/);
+  assert.match(f.prediction_prompt, /^The person in the white shirt /);
+  assert.match(f.scenario_description, /^30秒後、人物が/);
+  // a good swap at the QUIET band is kept as it is
+  assert.equal(forceToneWording('too_weak', 'The person slightly lifts the bottle.', '30秒後、少しボトルを持ち上げる。', { tone: 0.3 }).prediction_prompt, 'The person clearly lifts the bottle.');
+  for (let k = 0; k < 12; k += 1) {
+    const b = bvf(k % 3, 30);
+    assert.doesNotMatch(b.prediction_prompt, /reaches to the side with one arm and takes a visible object/);
+    assert.ok(!['reach-side', 'hold-chest', 'head'].includes(af2(b.prediction_prompt)), b.prediction_prompt);
+  }
+});
+
+test('QA 2026-11-06: past scene "as before" and chin-on-hand are classified (no-op / chin-rest), so they can be rejected', () => {
+  assert.equal(af2('The man clearly leans forward, adjusting his posture while keeping his gaze downward, and his chin rests on his hand as before.'), 'static');
+  assert.equal(af2('The man rolls his shoulders while his chin rests on his hand.'), 'chin-rest');
+});
+
+test('15-48-18 A: holding a smartphone, a two-hand / other-object plan puts the phone down first', async () => {
+  const { withHeldObjectFirst } = await import('./toneEnforce');
+  assert.equal(withHeldObjectFirst('The person writes a note on the paper with a pen.', 'black smartphone in right hand'), 'The person puts the smartphone down on the desk, then writes a note on the paper with a pen.');
+  assert.equal(withHeldObjectFirst('The person scrolls the phone with the thumb.', 'black smartphone in right hand'), 'The person scrolls the phone with the thumb.');
+  assert.equal(withHeldObjectFirst('The person rolls the chair back a little and turns it to one side.', 'black smartphone in right hand'), 'The person rolls the chair back a little and turns it to one side.');
+  assert.equal(withHeldObjectFirst('The person writes a note on the paper with a pen.', ''), 'The person writes a note on the paper with a pen.');
+});
+
+test('QA cycle 6 captions (15-54-08 A/C, 15-53-22 B): Chinese leftovers, 人は, 調整始めた, て-form endings', async () => {
+  const { plainCaption: pc, badJapaneseCaption: bad } = await import('./toneEnforce');
+  assert.equal(pc('30秒後、右手でキーボードの打鍵を始める的同时、左手はデスクの上に置き続ける。'), '30秒後、右手でキーボードの打鍵を始めると同時に、左手はデスクの上に置き続ける。');
+  assert.equal(pc('30秒前、人は黒いキーボードを両手で持ち、机の上に位置を調整始めた。'), '30秒前、人物は黒いキーボードを両手で持ち、机の上に位置を調整し始めた。');
+  assert.equal(pc('30秒後、片手で背負ったバックパックを開き、カメラの背を向けて。'), '30秒後、片手で背負ったバックパックを開き、カメラに背を向ける。');
+  assert.equal(bad('30秒後、他们は机に向かう。'), true);
+  assert.equal(bad('30秒後、人物が片手で首の後ろをかく。'), false);
 });

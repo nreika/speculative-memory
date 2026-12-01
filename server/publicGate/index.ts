@@ -10,7 +10,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {spawn} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
-import {createCookieSigner,createLoginLimiter,createPasswordVerifier,cookieHeader,readCookie,safeEqualString,VIEW_COOKIE,CAPTURE_COOKIE,SESSION_MS} from './auth';
+import {createCookieSigner,createLoginLimiter,createPasswordVerifier,cookieHeader,readCookie,safeEqualString,VIEW_COOKIE,CAPTURE_COOKIE,SESSION_MS,CAPTURE_SESSION_MS} from './auth';
 import {remoteCamera as defaultRemote,RemoteFrameError,REMOTE_MAX_FRAME_BYTES,type RemoteCameraStore} from '../remoteCamera';
 import {createSubmitGate,isSubmitRoute} from './submitGate';
 
@@ -25,7 +25,7 @@ export interface PublicGateOptions{
 
 const here=path.dirname(fileURLToPath(import.meta.url));
 const PAGE=[/^\/display\/[A-Za-z0-9][A-Za-z0-9_-]{0,63}\/?$/,/^\/control\/screen\/screen-[1-9][0-9]{0,2}\/?$/];
-const ASSETS=new Set(['/display/face-blur.mjs',...['screen.css','screen.mjs','timeline.mjs','face-blur.mjs'].map(f=>'/display-assets/'+f),...['player.css','output.mjs','timeline.mjs','face-blur.mjs'].map(f=>'/control/'+f)]);
+const ASSETS=new Set(['/display/face-blur.mjs',...['screen.css','screen.mjs','timeline.mjs','face-blur.mjs'].map(f=>'/display-assets/'+f),...['player.css','output.mjs','timeline.mjs','face-blur.mjs','noise.mjs'].map(f=>'/control/'+f)]);
 const API=[/^\/api\/displays\/[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/,/^\/api\/browser-outputs\/screen-[1-9][0-9]{0,2}$/];
 const IMAGE=[/^\/captures\/(?:display\/)?[A-Za-z0-9][A-Za-z0-9_.-]{0,239}\.(?:png|jpe?g|webp)$/i,/^\/captures\/browser-output-assets\/[A-Za-z0-9][A-Za-z0-9/_.-]{0,400}\.(?:png|jpe?g|webp)$/i,/^\/captures\/sequences\/[A-Za-z0-9][A-Za-z0-9_-]{0,63}\/[0-9]{4}\.(?:png|jpe?g)$/i];
 export const isGatePage=(p:string)=>PAGE.some(r=>r.test(p));
@@ -180,12 +180,19 @@ export function createPublicGateApp(options:PublicGateOptions){
     if(!safeEqualString(params.get('token'),captureToken)){limiter.fail(ip);log(`[public-gate] capture token rejected ip=${ip}`);return deny(res,404);}
     // Lax (2026-10-21): links opened from a chat app or QR code are cross-site navigations; with Strict the browser
     // dropped the cookie on the redirect and the phone saw 401. Frame POSTs stay same-origin only (Lax is not sent cross-site on POST).
-    res.setHeader('Set-Cookie',cookieHeader(CAPTURE_COOKIE,signer.issue('capture'),'/capture',SESSION_MS/1000,'Lax'));
+    res.setHeader('Set-Cookie',cookieHeader(CAPTURE_COOKIE,signer.issue('capture'),'/capture',CAPTURE_SESSION_MS/1000,'Lax'));
     return res.redirect(303,'/capture/');
    }
    if(query)return deny(res,400);
    if(!['/capture/','/capture/capture.mjs','/capture/status'].includes(route))return deny(res,404);
-   if(!capturer(req))return deny(res,401,'Open the capture link (with its token) on this device first.');
+   // 2026-11-16 (user decision): the capture page opens without the token. A pass is issued on the spot so the frame POST
+   // (same-origin cookie, one frame / 3 s, one device at a time) keeps working as before; the token link still works too.
+   if(!capturer(req)){
+    if(route!=='/capture/')return deny(res,401,'Open /capture/ on this device first.');
+    const pass=signer.issue('capture');
+    res.setHeader('Set-Cookie',cookieHeader(CAPTURE_COOKIE,pass,'/capture',CAPTURE_SESSION_MS/1000,'Lax'));
+    log(`[public-gate] capture page opened without token ip=${clientIp(req)}`);
+   }
    if(route==='/capture/status')return res.json({ok:true,...remote.status()});
    if(route==='/capture/capture.mjs')return res.type('text/javascript; charset=utf-8').sendFile(path.join(here,'capture.mjs'));
    res.setHeader('Content-Security-Policy',"default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'");
@@ -216,6 +223,8 @@ export function createPublicGateApp(options:PublicGateOptions){
   const page=isGatePage(route),asset=ASSETS.has(route),api=API.some(r=>r.test(route)),image=isGateImage(route);
   if(!page&&!asset&&!api&&!image)return deny(res,404);
   if(!viewer(req))return page?res.redirect(303,'/login?next='+route):deny(res,401);
+  // 2026-11-12: a screen with the "Outputs 1–4 (2×2)" source embeds screen-1..4 of this same origin; other sites still cannot frame it.
+  if(page&&route.startsWith('/control/screen/'))res.setHeader('X-Frame-Options','SAMEORIGIN');
   if(image){
    const entry=recent.get(route);
    if(!entry||entry.until<=now())return deny(res,404);

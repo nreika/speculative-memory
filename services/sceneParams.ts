@@ -1,7 +1,7 @@
 /**
  * Perform-panel scene controls (TouchDesigner sliders -> server):
  *   sceneDistancesSec  [a, b, c] signed distance of gen_a / gen_b / gen_c from the frame
- *                      (seconds, -600..+600, negative = past, positive = future)
+ *                      (seconds, -86400..+86400 = ±24 h, negative = past, positive = future)
  *   futureDistanceSec  legacy single distance N: used only when sceneDistancesSec is
  *                      missing/invalid, as [+N, +N, -N]
  *   presence           0..1  how much people appear / move
@@ -32,11 +32,11 @@ export interface SceneParams {
 }
 
 export const FUTURE_DISTANCE_MIN_SEC = 5;
-export const FUTURE_DISTANCE_MAX_SEC = 300;
+export const FUTURE_DISTANCE_MAX_SEC = 86400;
 
 /** Per-scene distance limits: |d| is clamped into this range, the sign is kept. */
 export const SCENE_DISTANCE_MIN_SEC = 5;
-export const SCENE_DISTANCE_MAX_SEC = 600;
+export const SCENE_DISTANCE_MAX_SEC = 86400; // 2026-11-21: was 600 (silently cut MAIN's 3600 to 10 min); the operator compares spans up to a day
 export const SCENE_DISTANCE_COUNT = 3;
 
 export const DEFAULT_SCENE_PARAMS: SceneParams = {
@@ -62,7 +62,7 @@ export const clampFutureDistanceSec = (value: unknown, fallback = DEFAULT_SCENE_
   return Math.min(FUTURE_DISTANCE_MAX_SEC, Math.max(FUTURE_DISTANCE_MIN_SEC, Math.round(n)));
 };
 
-/** Signed distance: |d| clamped to 5..600 s (integer), sign kept; 0 -> +5. */
+/** Signed distance: |d| clamped to 5..86400 s (integer), sign kept; 0 -> +5. */
 export const clampSignedDistanceSec = (value: unknown, fallback = 30): number => {
   const n = Math.round(readNumber(value) ?? fallback);
   const sign = n < 0 ? -1 : 1;
@@ -182,18 +182,21 @@ export function formatDistanceEn(sec: number): string {
   const s = Math.round(sec);
   const plural = (n: number, unit: string) => `${n} ${unit}${n === 1 ? "" : "s"}`;
   if (s < 60) return plural(s, "second");
-  const m = Math.floor(s / 60);
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
   const r = s % 60;
-  return r === 0 ? plural(m, "minute") : `${plural(m, "minute")} ${plural(r, "second")}`;
+  const parts = [h ? plural(h, "hour") : "", m ? plural(m, "minute") : "", r ? plural(r, "second") : ""].filter(Boolean);
+  return parts.join(" ");
 }
 
-/** "30秒", "2分", "1分30秒". */
+/** "30秒", "2分", "1分30秒", "2時間", "1時間30分". */
 export function formatDistanceJa(sec: number): string {
   const s = Math.round(sec);
   if (s < 60) return `${s}秒`;
-  const m = Math.floor(s / 60);
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
   const r = s % 60;
-  return r === 0 ? `${m}分` : `${m}分${r}秒`;
+  return `${h ? `${h}時間` : ""}${m ? `${m}分` : ""}${r ? `${r}秒` : ""}`;
 }
 
 /** "30 seconds after", "2 minutes before" (signed seconds). */
@@ -204,14 +207,15 @@ export const formatSignedDistanceEn = (signedSec: number): string =>
 export const formatSignedDistanceJa = (signedSec: number): string =>
   `${formatDistanceJa(Math.abs(signedSec))}${signedSec < 0 ? "前" : "後"}`;
 
-/** "+30s", "-2m", "-1m30s", "+10m" for logs. */
+/** "+30s", "-2m", "-1m30s", "+10m", "+1h", "-1h30m" for logs. */
 export function formatSignedDistanceShort(signedSec: number): string {
   const sign = signedSec < 0 ? "-" : "+";
   const a = Math.abs(Math.round(signedSec));
   if (a < 60) return `${sign}${a}s`;
-  const m = Math.floor(a / 60);
+  const h = Math.floor(a / 3600);
+  const m = Math.floor((a % 3600) / 60);
   const r = a % 60;
-  return r === 0 ? `${sign}${m}m` : `${sign}${m}m${r}s`;
+  return `${sign}${h ? `${h}h` : ""}${m ? `${m}m` : ""}${r ? `${r}s` : ""}`;
 }
 
 /**

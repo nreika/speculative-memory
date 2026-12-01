@@ -1,10 +1,10 @@
-import fs from 'node:fs/promises';import path from 'node:path';import {randomUUID}from'node:crypto';import{execFile}from'node:child_process';
+import fs from 'node:fs/promises';import path from 'node:path';import {randomUUID,createHash}from'node:crypto';import{execFile}from'node:child_process';
 import {validateBrowserDisplayContents,type BrowserDisplayContent}from'./browserDisplay';
 const PREFIX='/captures/browser-output-assets/';
 const FILE=/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.(png|jpg|webp)$/;
 const MIMES={png:'image/png',jpg:'image/jpeg',webp:'image/webp'}as const;
 export class BrowserOutputAssetError extends Error{readonly statusCode=400;constructor(message:string){super(message);}}
-interface Asset {filename:string;content:BrowserDisplayContent}
+interface Asset {filename:string;content:BrowserDisplayContent;/** of the stored bytes; rows saved before 2026-11-06 have none */sha256?:string}
 export interface BrowserOutputAssetsOptions{directory:string;maxBytes?:number;maxPixels?:number;python?:string;repositoryRoot?:string;inspect?:(data:Buffer,maxPixels:number)=>Promise<{format:'PNG'|'JPEG'|'WEBP';width:number;height:number}>}
 const INSPECT=`import sys,io,json
 from PIL import Image
@@ -29,7 +29,7 @@ export function createBrowserOutputAssets(options:BrowserOutputAssetsOptions){
  const load=()=>loaded??=(async()=>{
   let rows:Asset[];try{const stat=await fs.lstat(registry);if(!stat.isFile()||stat.isSymbolicLink())throw Error('Invalid asset registry');rows=JSON.parse(await fs.readFile(registry,'utf8'));}catch(error){if((error as NodeJS.ErrnoException).code==='ENOENT')rows=[];else throw error;}
   if(!Array.isArray(rows))throw Error('Invalid asset registry');const map=new Map<string,Asset>();
-  for(const row of rows){if(!row||!FILE.test(row.filename)||row.content?.imageUrl!==PREFIX+row.filename||row.content?.id!==row.filename.split('.')[0]||row.content?.provenance!=='uploaded'||row.content?.scope!=='uploaded'||![row.content.targetAtMs,row.content.recordedAtMs,row.content.generatedAtMs,row.content.sourceRecordedAtMs].every(t=>t===null)||typeof row.content.caption!=='string')throw Error('Invalid asset registry');const [content]=validateBrowserDisplayContents([row.content]);map.set(row.filename,{filename:row.filename,content});}return map;
+  for(const row of rows){if(!row||!FILE.test(row.filename)||row.content?.imageUrl!==PREFIX+row.filename||row.content?.id!==row.filename.split('.')[0]||row.content?.provenance!=='uploaded'||row.content?.scope!=='uploaded'||![row.content.targetAtMs,row.content.recordedAtMs,row.content.generatedAtMs,row.content.sourceRecordedAtMs].every(t=>t===null)||typeof row.content.caption!=='string')throw Error('Invalid asset registry');const [content]=validateBrowserDisplayContents([row.content]);map.set(row.filename,{filename:row.filename,content,...(typeof row.sha256==='string'&&/^[0-9a-f]{64}$/.test(row.sha256)?{sha256:row.sha256}:{})});}return map;
  })();
  const service={
   async list(){return [...(await load()).values()].map(row=>({...row.content}));},
@@ -38,7 +38,8 @@ export function createBrowserOutputAssets(options:BrowserOutputAssetsOptions){
    const absolutePath=path.join(directory,filename);try{const stat=await fs.lstat(absolutePath);if(!stat.isFile()||stat.isSymbolicLink())return null;const actual=await fs.realpath(absolutePath),root=await fs.realpath(directory);if(!actual.startsWith(root+path.sep))return null;}catch{return null;}
    return {absolutePath,contentType:MIMES[filename.split('.').pop()as keyof typeof MIMES]};
   },
-  importImage(input:{filename:string;imageDataUrl:string}):Promise<BrowserDisplayContent>{
+  /** reuse: an earlier upload with the same bytes and the same filename is returned instead of a new copy (scenario reloads). */
+  importImage(input:{filename:string;imageDataUrl:string;reuse?:boolean}):Promise<BrowserDisplayContent>{
    const work=async()=>{
     if(!input||typeof input.filename!=='string'||!input.filename||input.filename.length>200||/[\\/:\u0000-\u001f\u007f]/.test(input.filename)||input.filename==='.'||input.filename==='..')throw new BrowserOutputAssetError('Use a plain image filename');
     if(typeof input.imageDataUrl!=='string'||input.imageDataUrl.length>Math.ceil(maxBytes/3)*4+64)throw new BrowserOutputAssetError('Image exceeds size limit');
@@ -48,11 +49,13 @@ export function createBrowserOutputAssets(options:BrowserOutputAssetsOptions){
     const format={png:'PNG',jpeg:'JPEG',webp:'WEBP'}[match[1]];if(!magic||magic!==format)throw new BrowserOutputAssetError('Image signature does not match MIME');
     let dimensions;try{dimensions=await inspect(data,maxPixels);}catch{throw new BrowserOutputAssetError('Image decode failed');}
     if(dimensions.format!==magic||!Number.isSafeInteger(dimensions.width)||!Number.isSafeInteger(dimensions.height)||dimensions.width<1||dimensions.height<1||dimensions.width>16384||dimensions.height>16384||dimensions.width*dimensions.height>maxPixels)throw new BrowserOutputAssetError('Invalid or excessive image dimensions');
+    const sha256=createHash('sha256').update(data).digest('hex');
+    if(input.reuse){const same=[...(await load()).values()].reverse().find(row=>row.sha256===sha256&&row.content.caption===input.filename);if(same)return {...same.content};}
     const id=randomUUID(),filename=id+'.'+(magic==='JPEG'?'jpg':magic==='PNG'?'png':'webp');
     const content:BrowserDisplayContent={id,scope:'uploaded',provenance:'uploaded',imageUrl:PREFIX+filename,caption:input.filename,distanceSecSigned:null,targetAtMs:null,recordedAtMs:null,generatedAtMs:null,sourceRecordedAtMs:null};
     await fs.mkdir(directory,{recursive:true});const realDirectory=comparable(await fs.realpath(directory)),realRepository=comparable(await fs.realpath(repository));if(realDirectory===realRepository||realDirectory.startsWith(realRepository+path.sep))throw Error('Output assets must be outside the public repository');
     const rows=await load();await fs.writeFile(path.join(directory,filename),data,{flag:'wx'});
-    const next=new Map(rows);next.set(filename,{filename,content});const temporary=path.join(directory,'registry-'+randomUUID()+'.tmp');await fs.writeFile(temporary,JSON.stringify([...next.values()]),{flag:'wx'});await fs.rename(temporary,registry);loaded=Promise.resolve(next);return {...content};
+    const next=new Map(rows);next.set(filename,{filename,content,sha256});const temporary=path.join(directory,'registry-'+randomUUID()+'.tmp');await fs.writeFile(temporary,JSON.stringify([...next.values()]),{flag:'wx'});await fs.rename(temporary,registry);loaded=Promise.resolve(next);return {...content};
    };
    const result=tail.then(work);tail=result.catch(()=>{});return result;
   }

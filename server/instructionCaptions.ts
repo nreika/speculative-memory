@@ -28,7 +28,8 @@ export function createInstructionCaptionLookup(root:string, rows:()=>Row[]) {
       // MAIN shows the real action and the exact prompt that went to the image model (same archived object, not a copy).
       const scene=scenes[0],action=typeof scene.predictionPrompt==='string'&&scene.predictionPrompt.trim()?scene.predictionPrompt.trim().slice(0,2000):undefined;
       const full=typeof scene.imagePromptFull==='string'&&scene.imagePromptFull.trim()?scene.imagePromptFull.slice(0,20000):undefined;
-      const refs=Number.isInteger(scene.identityReferenceCount)?`${scene.identityReferenceCount} identity reference image(s)${typeof scene.referenceImage==='string'?' ('+scene.referenceImage+')':''}${Array.isArray(scene.identityReferenceCrops)&&scene.identityReferenceCrops.length?'; crops: '+scene.identityReferenceCrops.map((c:any)=>`${c.width}x${c.height}@${c.x},${c.y}`).join(' ').slice(0,300):''}`:undefined;
+      const attached=Number.isInteger(scene.identityReferenceCount)?(scene.referenceImage==='none'?0:scene.identityReferenceCount):undefined;
+      const refs=attached!==undefined?`${attached===0?'no reference image':attached+' reference image'+(attached===1?'':'s')+(typeof scene.referenceImage==='string'&&scene.referenceImage!=='attached'?' ('+scene.referenceImage+')':'')}${Array.isArray(scene.identityReferenceCrops)&&scene.identityReferenceCrops.length?'; crops: '+scene.identityReferenceCrops.map((c:any)=>`${c.width}x${c.height}@${c.x},${c.y}`).join(' ').slice(0,300):''}`:undefined;
       return {...request,plannedDescription:text.trim(),...(action?{predictionPrompt:action}:{}),...(full?{imagePromptFull:full}:{}),...(refs?{referenceNote:refs}:{})};
     } catch {return;}
   };

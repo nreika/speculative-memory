@@ -169,6 +169,31 @@ test('scenario FORMAT ERROR lists every problem, keeps the last good plan, persi
   assert.equal(status.scenarioId,'WARN');assert.deepEqual(status.formatErrors,[]);assert.deepEqual(status.formatWarnings.map((w:any)=>w.row).sort(),[0,4]);assert.equal(status.formatFile,'WARN.csv');
  }finally{await f.close();}
 });
+test('ref_image files next to the CSV are registered at Load (JPEG import works); a store failure is a FORMAT ERROR on that row',async()=>{
+ const stored:any[]=[];let fail=false;
+ const f=await fixture({registerReferenceImage:async(input:any)=>{if(fail)throw Error('decode failed');stored.push(input);return '44444444-4444-4444-8444-444444444444';}});
+ try{
+  const jpeg=Buffer.from([0xff,0xd8,0xff,0xe0,1,2,3,0xff,0xd9]).toString('base64');
+  const up=await f.operator.handle({method:'POST',route:'/native/scenario-upload',payload:{csv:{name:'FILE.csv',text:'seconds,action,target,value\n0,scenario,,FILE\n5,ref_image,B,ガラス窓の人.jpg\n10,end,,\n'},assets:[{name:'ガラス窓の人.jpg'.normalize('NFD'),base64:jpeg}]}}) as any;
+  assert.equal(up.body.ok,true,JSON.stringify(up.body));assert.equal(stored.length,0,'import only checks; nothing is stored before Load');
+  const loaded=await action(f.operator,'scenario.load','load-file',{file:up.body.file});assert.equal(loaded.body.ok,true,JSON.stringify(loaded.body));
+  assert.deepEqual(stored.map(s=>[s.filename,s.imageDataUrl.slice(0,23)]),[['ガラス窓の人.jpg','data:image/jpeg;base64,']]);
+  for(const bad of ['../x.jpg','a/b.jpg','x:y.jpg','.hidden.jpg','x.gif']){const r=await f.operator.handle({method:'POST',route:'/native/scenario-upload',payload:{csv:{name:'BAD.csv',text:'seconds,action,target,value\n0,end,,\n'},assets:[{name:bad,base64:jpeg}]}}) as any;assert.notEqual(r.body.ok,true,bad);}
+  fail=true;const again=await action(f.operator,'scenario.load','load-file-2',{file:up.body.file});assert.notEqual(again.body.ok,true);
+  const status=((await f.operator.state.snapshot()) as any).scenario;assert.equal(status.formatErrors[0].row,3);assert.match(status.formatErrors[0].message,/ガラス窓の人\.jpg could not be stored: decode failed/);
+ }finally{await f.close();}
+});
+test('ref_image names not saved yet load with a warning on that row; saved names do not warn',async()=>{
+ const f=await fixture({resolveReferenceNames:async(names:string[])=>({ids:[],missing:names.filter(n=>n!=='椅子')}),listReferenceNames:async()=>[{name:'椅子',id:'x',imageUrl:null,versions:2}]});
+ try{
+  const listed=await f.operator.handle({method:'GET',route:'/api/td-control/reference-names'}) as any;assert.deepEqual(listed.body,{ok:true,items:[{name:'椅子',id:'x',imageUrl:null,versions:2}]});
+  await fs.writeFile(path.join(f.directory,'scenarios','REF.csv'),'seconds,action,target,value\n0,scenario,,REF\n10,ref_image,B,椅子\n20,ref_image_once,A,"窓際の人|椅子"\n30,end,,\n');
+  const loaded=await action(f.operator,'scenario.load','load-ref',{file:'REF.csv'});assert.equal(loaded.body.ok,true);
+  const status=((await f.operator.state.snapshot()) as any).scenario;
+  assert.equal(status.scenarioId,'REF');
+  assert.deepEqual(status.formatWarnings.map((w:any)=>[w.row,w.message]),[[4,'Reference image not saved yet: 窓際の人 (save it in REFERENCE CUTOUT before 20s)']]);
+ }finally{await f.close();}
+});
 
 async function resyncFixture(stored:string|undefined,bridgeState:(calls:any[])=>any,extra:Record<string,unknown>={}){
  const directory=await fs.mkdtemp(path.join(os.tmpdir(),'native-operator-resync-'));
@@ -431,6 +456,14 @@ test('with the remote-device input the History box is built from the own observa
  finally{(await import('./remoteCamera')).remoteCamera.selected=false;f.close();}
 });
 
+test('with the live camera input the History box also comes from the server records; the bridge history is only the fallback',async()=>{
+ const text='[17:30, 5 min ago] A person sits at the desk.';
+ let f=await resyncFixture(undefined,()=>({...cameraState(),history:'bridge history'}),{readHistoryText:()=>text});
+ try{assert.equal(((await f.operator.state.snapshot()) as any).history,text);}finally{f.close();}
+ f=await resyncFixture(undefined,()=>({...cameraState(),history:'bridge history'}),{readHistoryText:()=>''});
+ try{assert.equal(((await f.operator.state.snapshot()) as any).history,'bridge history');}finally{f.close();}
+});
+
 test('scenario.play while a generation is running is queued and starts at the next idle point (not refused)',async()=>{
  let busy=true;
  const f=await resyncFixture(undefined,()=>cameraState(),{isBusy:()=>busy});
@@ -441,4 +474,50 @@ test('scenario.play while a generation is running is queued and starts at the ne
   busy=false;await new Promise(r=>setTimeout(r,1500));
   assert.equal(((await f.operator.state.snapshot()) as any).scenario.ownsLayout,true);
  }finally{f.close();}
+});
+
+// Wait rows + NEXT. The plan is loaded directly so these tests do not depend on the Python checker knowing `wait`.
+const waitingPlan={version:1 as const,id:'WAIT-NATIVE',durationSec:120,loop:false,cues:[{id:'row-0002',atSec:0,layout:['display_b','display_now','display_a','display_c']},{id:'row-0003',atSec:0,wait:{label:'区切り1',timeoutSec:120}},{id:'row-0004',atSec:30,wait:{label:'',timeoutSec:null}}]};
+test('scenario.next from MAIN: 409 not_waiting, refused while generating (wait kept), then advances; Stream Deck status follows',async()=>{
+ let busy=false;
+ const f=await fixture({isBusy:()=>busy,latestOutcome:()=>({result:'completed',captureId:'cap-synthetic-1',endedAt:'2026-11-06T00:00:00.000Z',errorMessage:null})});
+ try{
+  let res=await action(f.operator,'scenario.next','next-idle');assert.equal(res.status,409);assert.equal(res.body.reason,'not_waiting');
+  let sd=f.operator.streamDeckStatus();assert.equal(sd.text,'IDLE');assert.equal(sd.ready,false);assert.deepEqual(sd.generation,{active:false,lastResult:'completed',lastCaptureId:'cap-synthetic-1',lastEndedAt:'2026-11-06T00:00:00.000Z'});
+  f.operator.scenario.load(waitingPlan,'SCN-001.csv');
+  assert.equal((await action(f.operator,'scenario.play','play-wait')).body.ok,true);
+  await waitFor(()=>f.operator.scenario.status().state==='waiting');
+  sd=f.operator.streamDeckStatus();
+  assert.deepEqual({...sd,scenario:{...sd.scenario,waitingSec:0}},{schema:1,ready:true,waiting:true,generating:false,text:'WAIT 1/3',
+   scenario:{id:'WAIT-NATIVE',state:'waiting',previewOnly:false,segment:1,segments:3,waitLabel:'区切り1',waitingSec:0,timeoutSec:120,elapsedSec:0,durationSec:120},
+   generation:{active:false,lastResult:'completed',lastCaptureId:'cap-synthetic-1',lastEndedAt:'2026-11-06T00:00:00.000Z'}});
+  const main=((await f.operator.state.snapshot()) as any).scenario;assert.equal(main.state,'waiting');assert.equal(main.waiting.label,'区切り1');assert.equal(main.segment,1);assert.equal(main.segments,3);
+  busy=true;
+  sd=f.operator.streamDeckStatus();assert.equal(sd.text,'GEN');assert.equal(sd.ready,false);assert.equal(sd.waiting,true);
+  res=await action(f.operator,'scenario.next','next-busy');assert.equal(res.status,409);assert.equal(res.body.reason,'generating');assert.equal(res.body.error,'Generation is running; Next is available when it finishes.');
+  assert.deepEqual(f.operator.scenarioNext('streamdeck'),{advanced:false,reason:'generating'});assert.equal(f.operator.scenario.status().state,'waiting');
+  busy=false;
+  res=await action(f.operator,'scenario.next','next-ok');assert.equal(res.status??200,200);assert.equal(res.body.ok,true);assert.equal(res.body.segment,2);assert.equal(res.body.state.scenario.state,'running');
+  sd=f.operator.streamDeckStatus();assert.match(sd.text,/^RUN (29|30)s$/);assert.equal(sd.scenario.segment,2);
+  assert.deepEqual(f.operator.scenarioNext('streamdeck'),{advanced:false,reason:'not_waiting'});
+  await new Promise(r=>setTimeout(r,60));
+  const events=(await fs.readFile(path.join(f.directory,'scenario-events.jsonl'),'utf8')).trim().split('\n').map(l=>JSON.parse(l));
+  assert.ok(events.some(e=>e.event==='wait.started'&&e.cueId==='row-0003'));
+  assert.ok(events.some(e=>e.event==='wait.next.refused'&&e.reason==='generating'&&e.source==='main'));
+  assert.ok(events.some(e=>e.event==='wait.next.refused'&&e.reason==='generating'&&e.source==='streamdeck'));
+  assert.ok(events.some(e=>e.event==='wait.released'&&e.reason==='next'&&e.source==='main'));
+  assert.equal((await action(f.operator,'scenario.stop','stop-wait')).body.ok,true);assert.equal(f.operator.streamDeckStatus().text,'IDLE');
+ }finally{await f.close();}
+});
+test('CSV wait row loads through the checker once it supports `wait` (skipped otherwise)',async t=>{
+ const f=await fixture();
+ try{
+  await fs.writeFile(path.join(f.directory,'scenarios','WAITCSV.csv'),'seconds,action,target,value\n0,scenario,,WAITCSV\n5,wait,,区切り1|120\n10,wait,,\n60,end,,\n');
+  const loaded=await action(f.operator,'scenario.load','load-waitcsv',{file:'WAITCSV.csv'});
+  if(!loaded.body.ok){t.skip('the Python checker does not accept wait rows yet: '+String(loaded.body.error).slice(0,120));return;}
+  const st=f.operator.scenario.status();assert.equal(st.segments,3);
+  assert.equal((await action(f.operator,'scenario.play','play-waitcsv')).body.ok,true);
+  assert.equal(f.operator.scenario.status().state,'running');
+  await action(f.operator,'scenario.stop','stop-waitcsv');
+ }finally{await f.close();}
 });

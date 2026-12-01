@@ -86,6 +86,7 @@ export function withRemoteCamera(base:OperatorInputClient,store:RemoteCameraStor
  return {
   remote:()=>store.status(),
   ...(base.openPreviewStream?{openPreviewStream:(signal:AbortSignal,ms?:number)=>base.openPreviewStream!(signal,ms)}:{}),
+  ...(base.readAuxFrame?{readAuxFrame:(cameraIndex:number)=>base.readAuxFrame!(cameraIndex)}:{}),
   readState:()=>store.selected?remoteState():base.readState(),
   readPreview:async()=>{
    if(!store.selected)return base.readPreview();

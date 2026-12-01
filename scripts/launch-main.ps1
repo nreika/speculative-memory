@@ -11,15 +11,7 @@ function Log($m) { Add-Content -Path $log -Value ("{0} {1}" -f (Get-Date -Format
 function Listening($port) { [bool](Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue) }
 $ps = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
 
-$labRoot = 'C:\Users\nmrei\claude-code\qwen21-turbo-lab'
-$comfyLaunch = Join-Path $labRoot 'launch-comfy8001.ps1'
-$comfyLog = Join-Path $labRoot 'runtime\comfy8001-autostart.log'
-if (-not (Listening 8001)) {
-  if (Test-Path $comfyLaunch) {
-    Log 'starting ComfyUI 8001'
-    Start-Process -FilePath $ps -WindowStyle Hidden -WorkingDirectory $labRoot -ArgumentList @('-NoProfile','-WindowStyle','Hidden','-ExecutionPolicy','Bypass','-Command',"& '$comfyLaunch' *>> '$comfyLog'")
-  } else { Log "missing $comfyLaunch" }
-} else { Log 'ComfyUI 8001 already running' }
+Log (& (Join-Path $PSScriptRoot 'start-comfy8001.ps1') | Out-String).Trim()
 
 if (-not (Listening 3000)) {
   Log 'starting Node 3000'

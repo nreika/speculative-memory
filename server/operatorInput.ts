@@ -14,10 +14,15 @@ export type OperatorInputErrorCode='CONFIGURATION'|'AUTH_UNAVAILABLE'|'HTTP_REJE
 export class OperatorInputError extends Error {
  constructor(public readonly code:OperatorInputErrorCode,message:string,public readonly indeterminate=false,public readonly httpStatus?:number){super(message);this.name='OperatorInputError';}
 }
-export interface OperatorInputOptions {env?:NodeJS.ProcessEnv;fetch?:typeof fetch;readToken?:(file:string)=>Promise<string>;timeoutMs?:number;now?:()=>number}
-export interface OperatorInputClient {readState():Promise<OperatorInputState>;readPreview():Promise<OperatorInputPreview>;openPreviewStream?(signal:AbortSignal,connectTimeoutMs?:number):Promise<Response>;readFrame():Promise<OperatorInputFrame>;select(request:{setId:OperatorInputSelection;requestId:string;cameraIndex?:number}):Promise<OperatorInputSelectResult>}
+export interface OperatorInputOptions {retryDelayMs?:number;getTimeoutMs?:number;env?:NodeJS.ProcessEnv;fetch?:typeof fetch;readToken?:(file:string)=>Promise<string>;timeoutMs?:number;now?:()=>number}
+/** One still from a laptop camera that is NOT the selected input (e.g. the built-in camera while the USB camera is live). Reference use only; never a NOW frame. */
+export interface OperatorAuxFrame {schema:1;cameraIndex:number;capturedAt:string;image:string;sha256:string;width:number;height:number}
+export interface OperatorInputClient {readState():Promise<OperatorInputState>;readPreview():Promise<OperatorInputPreview>;openPreviewStream?(signal:AbortSignal,connectTimeoutMs?:number):Promise<Response>;readFrame():Promise<OperatorInputFrame>;readAuxFrame?(cameraIndex:number):Promise<OperatorAuxFrame>;select(request:{setId:OperatorInputSelection;requestId:string;cameraIndex?:number}):Promise<OperatorInputSelectResult>}
 const SETS=['TSC-001','TSC-002','TSC-003']as const;const SELECT=[...SETS,'cycle','camera'];const MAX_IMAGE_BYTES=32*1024*1024;
-function invalid():never{throw new OperatorInputError('INVALID_RESPONSE','Input bridge returned inconsistent data');}
+function invalid(reason?:string):never{throw new OperatorInputError('INVALID_RESPONSE','Input bridge returned inconsistent data'+(reason?' ('+reason+')':''));}
+/** A frame whose capturedAt is outside +-2 s of now: transient (bridge/network stall), not malformed data. */
+export const STALE_FRAME_MESSAGE='Input bridge frame is stale';
+function stale():never{throw new OperatorInputError('INVALID_RESPONSE',STALE_FRAME_MESSAGE);}
 const object=(x:unknown):x is Record<string,any>=>!!x&&typeof x==='object'&&!Array.isArray(x);
 const integer=(x:unknown,min=0)=>Number.isSafeInteger(x)&&Number(x)>=min;
 const finite=(x:unknown,min=0)=>typeof x==='number'&&Number.isFinite(x)&&x>=min;
@@ -27,13 +32,13 @@ const sha=(x:unknown)=>typeof x==='string'&&/^[a-f0-9]{64}$/.test(x);
 const frameId=(x:unknown,setId:unknown)=>typeof x==='string'&&SETS.includes(setId as OperatorSetId)&&new RegExp('^'+setId+'-F[0-9]{3,8}$').test(x);
 function pinned<T>(value:T):T{const copy=structuredClone(value);function freeze(x:any){if(x&&typeof x==='object'){for(const v of Object.values(x))freeze(v);Object.freeze(x);}}freeze(copy);return copy;}
 function validateState(value:unknown):OperatorInputState {
- if(!object(value)||value.schema!==1||!['test-replay','live-camera'].includes(value.inputKind)||!integer(value.observedAtMs)||!Object.hasOwn(value,'history')||!Object.hasOwn(value,'sourceScope'))invalid();
+ if(!object(value)||value.schema!==1||!['test-replay','live-camera'].includes(value.inputKind)||!integer(value.observedAtMs)||!Object.hasOwn(value,'history')||!Object.hasOwn(value,'sourceScope'))invalid('state.envelope');
  let r=value.replay;
  // live-camera (2026-10-19): the bridge reports an idle replay object {active:false,setId:null,cycle,pendingSet} instead of null;
  // normalise it to null so the strict test-replay checks below do not reject the live state ("inconsistent data" / 504 on select).
  if(value.inputKind==='live-camera'&&object(r)&&r.active===false&&(r.setId===null||r.setId===undefined)&&(r.pendingSet===null||r.pendingSet===undefined||SELECT.includes(r.pendingSet))){r=null;(value as Record<string,unknown>).replay=null;}
  if(value.inputKind==='test-replay'||r!==null){
-  if(!object(r)||typeof r.active!=='boolean'||![...SETS,'cycle'].includes(r.setId)||!runId(r.testRunId)||typeof r.currentFrameId!=='string'||r.currentFrameId.length>128||!finite(r.offsetSec)||!integer(r.loop,1)||typeof r.cycle!=='boolean'||!(r.pendingSet===null||SELECT.includes(r.pendingSet)))invalid();
+  if(!object(r)||typeof r.active!=='boolean'||![...SETS,'cycle'].includes(r.setId)||!runId(r.testRunId)||typeof r.currentFrameId!=='string'||r.currentFrameId.length>128||!finite(r.offsetSec)||!integer(r.loop,1)||typeof r.cycle!=='boolean'||!(r.pendingSet===null||SELECT.includes(r.pendingSet)))invalid('state.replay');
   if(r.setId!=='cycle'&&!frameId(r.currentFrameId,r.setId))invalid();
  }
  return value as OperatorInputState;
@@ -53,9 +58,9 @@ function validateFrame(value:unknown,now=Date.now()):OperatorInputFrame {
  if(!object(value)||value.schema!==1)invalid();const state=validateState(value.state);
  if(state.inputKind==='live-camera'){
   const p=value.sourceParams,f=value.sourceFrame;
-  if(!object(p)||!object(f)||p.source!=='live-camera'||p.inputKind!=='live-camera'||p.sourceScope!=='camera:main'||!timestamp(p.capturedAt)||!p.capturedAt.endsWith('Z')||p.test!==undefined||p.recordHistory!==undefined||Object.keys(p).some(k=>k.startsWith('test'))||state.sourceScope!=='camera:main'||f.id!=='camera:main'||!sha(value.sha256)||f.sha256!==value.sha256)invalid();
-  const age=now-Date.parse(p.capturedAt);if(!Number.isFinite(age)||age>2000||age< -2000)invalid();
-  const im=image(value.image);if(im.sha256!==value.sha256||f.width!==im.width||f.height!==im.height||typeof value.suggestedCaptureId!=='string'||!/^camera-[0-9]{10,16}-[a-f0-9]{8}$/.test(value.suggestedCaptureId))invalid();
+  if(!object(p)||!object(f)||p.source!=='live-camera'||p.inputKind!=='live-camera'||p.sourceScope!=='camera:main'||!timestamp(p.capturedAt)||!p.capturedAt.endsWith('Z')||p.test!==undefined||p.recordHistory!==undefined||Object.keys(p).some(k=>k.startsWith('test'))||state.sourceScope!=='camera:main'||f.id!=='camera:main'||!sha(value.sha256)||f.sha256!==value.sha256)invalid('frame.live-fields');
+  const age=now-Date.parse(p.capturedAt);if(!Number.isFinite(age))invalid('frame.capturedAt');if(age>2000||age< -2000)stale();
+  const im=image(value.image);if(im.sha256!==value.sha256||f.width!==im.width||f.height!==im.height||typeof value.suggestedCaptureId!=='string'||!/^camera-[0-9]{10,16}-[a-f0-9]{8}$/.test(value.suggestedCaptureId))invalid('frame.image-or-captureId');
   return value as OperatorInputFrame;
  }
  const p=value.sourceParams,f=value.sourceFrame,r=state.replay!;if(!object(p)||!object(f)||p.test!==true||p.source!=='test'||p.recordHistory!==false||!SETS.includes(p.testSceneId)||!frameId(p.testFrameId,p.testSceneId)||!runId(p.testRunId)||!integer(p.testLoop,1)||!timestamp(p.testSourceStartedAt))invalid();
@@ -66,6 +71,13 @@ function validateFrame(value:unknown,now=Date.now()):OperatorInputFrame {
  const im=image(value.image);if(im.sha256!==value.sha256||f.width!==im.width||f.height!==im.height)invalid();
  if(typeof value.suggestedCaptureId!=='string'||!new RegExp('^test-'+p.testFrameId+'-L'+String(p.testLoop).padStart(3,'0')+'-[0-9]{10,16}$').test(value.suggestedCaptureId))invalid();
  return value as OperatorInputFrame;
+}
+/** Bridge GET /api/input/aux-frame?cameraIndex=N (docs/LAPTOP-AUX-CAMERA.md). The still may be up to 10 s old. */
+export function validateAuxFrame(value:unknown,cameraIndex:number,now=Date.now()):OperatorAuxFrame {
+ if(!object(value)||value.schema!==1||value.cameraIndex!==cameraIndex||!timestamp(value.capturedAt))invalid('aux-frame.envelope');
+ const age=now-Date.parse(value.capturedAt);if(age>10000||age< -2000)stale();
+ const im=image(value.image);if(value.sha256!==im.sha256||value.width!==im.width||value.height!==im.height)invalid('aux-frame.image');
+ return {schema:1,cameraIndex,capturedAt:value.capturedAt,image:value.image,sha256:im.sha256,width:im.width,height:im.height};
 }
 function validatePreview(value:unknown):OperatorInputPreview {
  if(!object(value)||!['replay','camera'].includes(value.kind)||!integer(value.observedAtMs))invalid();image(value.dataUrl);
@@ -79,17 +91,17 @@ async function jsonBody(response:Response):Promise<unknown>{
 }
 /** Private fixed-endpoint client only. No public route and no automatic mutation retry. */
 export function createOperatorInputClient(options:OperatorInputOptions={}):OperatorInputClient {
- const env=options.env??process.env,http=options.fetch??fetch,read=options.readToken??(file=>fs.readFile(file,'utf8')),timeout=options.timeoutMs??5000;
- if(!Number.isInteger(timeout)||timeout<1||timeout>30000)throw new OperatorInputError('CONFIGURATION','Invalid input bridge timeout');
- async function request<T>(endpoint:'state'|'preview'|'frame'|'select',validate:(data:unknown)=>T,payload?:{setId:OperatorInputSelection;requestId:string;cameraIndex?:number}):Promise<T>{
+ const env=options.env??process.env,http=options.fetch??fetch,read=options.readToken??(file=>fs.readFile(file,'utf8')),timeout=options.timeoutMs??5000,getTimeout=options.getTimeoutMs??options.timeoutMs??15000,retryDelay=options.retryDelayMs??1000;
+ if(!Number.isInteger(timeout)||timeout<1||timeout>30000||!Number.isInteger(getTimeout)||getTimeout<1||getTimeout>30000)throw new OperatorInputError('CONFIGURATION','Invalid input bridge timeout');
+ async function request<T>(endpoint:'state'|'preview'|'frame'|'select'|'aux-frame',validate:(data:unknown)=>T,payload?:{setId:OperatorInputSelection;requestId:string;cameraIndex?:number},query=''):Promise<T>{
   const {origin,file}=configured(env),mutation=endpoint==='select',ctrl=new AbortController();let dispatched=false,timer:ReturnType<typeof setTimeout>;
   const work=async()=>{try{let token:string;try{token=(await read(file)).trim();}catch{throw new OperatorInputError('AUTH_UNAVAILABLE','Input bridge authorization is unavailable');}ctrl.signal.throwIfAborted();if(!/^[A-Za-z0-9_-]{32,512}$/.test(token))throw new OperatorInputError('AUTH_UNAVAILABLE','Input bridge authorization is unavailable');
    const headers:Record<string,string>={Authorization:'Bearer '+token};if(mutation){headers['Content-Type']='application/json';headers['X-Control-Request']='1';}dispatched=true;
-   const response=await http(origin+'/api/input/'+endpoint,{method:mutation?'POST':'GET',headers,signal:ctrl.signal,redirect:'error',cache:'no-store',...(mutation?{body:JSON.stringify(payload)}:{})});ctrl.signal.throwIfAborted();
+   const response=await http(origin+'/api/input/'+endpoint+query,{method:mutation?'POST':'GET',headers,signal:ctrl.signal,redirect:'error',cache:'no-store',...(mutation?{body:JSON.stringify(payload)}:{})});ctrl.signal.throwIfAborted();
    if(!response.ok){if(mutation&&(response.status>=500||response.status===408))throw new OperatorInputError('INDETERMINATE','Input selection outcome is unknown; do not resend automatically',true,response.status);throw new OperatorInputError('HTTP_REJECTED','Input bridge rejected the request',false,response.status);}
    return pinned(validate(await jsonBody(response)));
   }catch(error){if(error instanceof OperatorInputError){if(mutation&&dispatched&&error.code==='INVALID_RESPONSE')throw new OperatorInputError('INDETERMINATE','Input selection outcome is unknown; do not resend automatically',true);throw error;}throw new OperatorInputError(mutation&&dispatched?'INDETERMINATE':ctrl.signal.aborted?'TIMEOUT':'TRANSPORT',mutation&&dispatched?'Input selection outcome is unknown; do not resend automatically':'Input bridge request failed',mutation&&dispatched);}};
-  const deadline=new Promise<T>((_,reject)=>{timer=setTimeout(()=>{ctrl.abort();reject(new OperatorInputError(mutation&&dispatched?'INDETERMINATE':'TIMEOUT',mutation&&dispatched?'Input selection outcome is unknown; do not resend automatically':'Input bridge request timed out',mutation&&dispatched));},timeout);});
+  const deadline=new Promise<T>((_,reject)=>{timer=setTimeout(()=>{ctrl.abort();reject(new OperatorInputError(mutation&&dispatched?'INDETERMINATE':'TIMEOUT',mutation&&dispatched?'Input selection outcome is unknown; do not resend automatically':'Input bridge request timed out',mutation&&dispatched));},mutation?timeout:getTimeout);});
   try{return await Promise.race([work(),deadline]);}finally{clearTimeout(timer!);}
  }
  async function openPreviewStream(signal:AbortSignal,connectTimeoutMs=10000):Promise<Response>{
@@ -103,7 +115,11 @@ export function createOperatorInputClient(options:OperatorInputOptions={}):Opera
   catch(error){signal.removeEventListener('abort',onAbort);if(error instanceof OperatorInputError)throw error;throw new OperatorInputError(ctrl.signal.aborted?'TIMEOUT':'TRANSPORT','Input bridge preview stream failed');}
   finally{clearTimeout(timer);}
  }
- return {openPreviewStream,readState:()=>request('state',validateState),readPreview:()=>request('preview',validatePreview),readFrame:()=>request('frame',value=>validateFrame(value,(options.now??Date.now)())),select:async payload=>{
+ /** Idempotent GET: one retry after retryDelay on a timeout or a stale frame (transient bridge stall). Never used for select. */
+ const once=async<T>(fn:()=>Promise<T>):Promise<T>=>{try{return await fn();}catch(e){if(e instanceof OperatorInputError&&(e.code==='TIMEOUT'||e.code==='INVALID_RESPONSE'&&e.message===STALE_FRAME_MESSAGE)){await new Promise(r=>setTimeout(r,retryDelay));return fn();}throw e;}};
+ return {openPreviewStream,readState:()=>once(()=>request('state',validateState)),readPreview:()=>request('preview',validatePreview),readFrame:()=>once(()=>request('frame',value=>validateFrame(value,(options.now??Date.now)()))),
+  readAuxFrame:cameraIndex=>{if(!Number.isInteger(cameraIndex)||cameraIndex<0||cameraIndex>3)throw new OperatorInputError('CONFIGURATION','Camera index is 0..3');return request('aux-frame',value=>validateAuxFrame(value,cameraIndex,(options.now??Date.now)()),undefined,'?cameraIndex='+cameraIndex);},
+  select:async payload=>{
   if(!object(payload)||!SELECT.includes(payload.setId)||typeof payload.requestId!=='string'||!/^[A-Za-z0-9_-]{8,128}$/.test(payload.requestId)||Object.keys(payload).some(k=>!['setId','requestId','cameraIndex'].includes(k))||payload.cameraIndex!==undefined&&(payload.setId!=='camera'||!Number.isInteger(payload.cameraIndex)||payload.cameraIndex<0||payload.cameraIndex>3))throw new OperatorInputError('CONFIGURATION','Invalid input selection');
   return request('select',data=>{if(!object(data))invalid();if(data.requestId!==undefined&&data.requestId!==payload.requestId)invalid();const state=validateState(object(data.state)?data.state:data);return {requestId:payload.requestId,setId:payload.setId,state};},payload);
  }};

@@ -1,4 +1,6 @@
 import {sharedOllamaContextLength} from "./sharedOllamaContext";
+import { PERSON_RESIZED_FIX } from './personFrame';
+import {heldObjectCorrection} from "./heldObject";
 /** Display gate: every source person must appear exactly once in a generated image. */
 export interface PeopleIntegrity {
   ok: boolean | null;
@@ -81,6 +83,7 @@ export function targetedCorrection(verdict: PeopleIntegrity, opts: { expectedPeo
   if (has('incoherent_body')) parts.push('Draw each person as ONE coherent body: the face on the front of the head, the arms attached at the shoulders and bending naturally for the torso; never a face on the back of the head and never an arm coming out of the back.');
   if (has('person_too_large') && opts.sizeAnchor) parts.push(opts.sizeAnchor);
   if (has('wrong_person')) parts.push('The person is exactly the person shown in image2 (same hair, same clothes, same build): never a different person.' + (opts.lookNote ? ' ' + opts.lookNote : ''));
+  if (has('person_resized')) parts.push(PERSON_RESIZED_FIX);
   if (has('person_moved')) parts.push('The person keeps exactly the same position, size and distance from the camera as in the input: do not move, enlarge or re-centre them; only the pose changes.');
   if (has('duplicate_object')) {
     const named = (reason.match(/duplicate_object: [^(]*\(([^)]*)\)/)?.[1] ?? '').split(',').map((x) => x.split(':')[0].trim()).filter(Boolean);
@@ -88,14 +91,26 @@ export function targetedCorrection(verdict: PeopleIntegrity, opts: { expectedPeo
   }
   if (has('face_on_back_view')) parts.push('The person is seen from behind: keep the back of the head toward the camera. No face, eyes, nose or mouth may appear anywhere on this person.');
   if (has('action_not_shown') && opts.plannedAction) parts.push('The requested action must be clearly visible in the pose: ' + opts.plannedAction.trim().slice(0, 300));
+  if (has('held_object_mismatch')) parts.push(heldObjectCorrection(reason));
   if (has('extra_hand')) parts.push('Each person has exactly two hands and two arms; no extra hand, arm or finger anywhere.');
   const identity = !verdict.defect || /Expected \d+ people|Person count, identity or uniqueness mismatch|Single-person inventory/.test(reason);
   if (identity) parts.push(opts.expectedPeople === 0 ? 'No person may appear anywhere in the image.' : IDENTITY_CORRECTION);
   return parts.join(' ');
 }
 
+/** Base64 payload of an image data URL (mime prefix ignored), or null. */
+const imagePayload = (value: string) => /^data:image\/[^;]+;base64,(.+)$/s.exec(value)?.[1]?.replace(/\s+/g, '') ?? null;
+/** Issue 9: true when two image data URLs carry the same bytes (e.g. a scene that returned the NOW frame unedited). */
+export function sameImageBytes(a: string | null | undefined, b: string | null | undefined): boolean {
+  if (!a || !b) return false;
+  if (a === b) return true;
+  const pa = imagePayload(a), pb = imagePayload(b);
+  return !!pa && !!pb && Buffer.from(pa, 'base64').equals(Buffer.from(pb, 'base64'));
+}
+export const UNEDITED_SOURCE_REASON = 'unedited source frame (NOW): nothing was generated, inspection skipped';
+
 export type UniquePeopleResult =
-  | { image: string; verdict: PeopleIntegrity; attempts: number; skipped?: undefined; actionMismatch?: true }
+  | { image: string; verdict: PeopleIntegrity; attempts: number; skipped?: undefined; actionMismatch?: true; heldObjectMismatch?: true; unedited?: true }
   | { skipped: true; defect: string; verdict: PeopleIntegrity; attempts: number; image?: undefined };
 
 /**
@@ -115,14 +130,32 @@ export async function generateUniquePeople(args: {
   lookNote?: string;
   expectedPeople?: number;
   onExhausted?: 'throw' | 'skip';
+  /** An unknown verdict (ok:null: the inspection call failed) publishes the candidate instead of retrying / skipping. */
+  publishWhenUnavailable?: boolean;
   signal?: AbortSignal;
+  /** Issue 9: the candidate is the source frame itself (no edit). It is published without any inspection, never rejected. */
+  unedited?: (image: string) => boolean;
+  /** A rejection for which no retry is made (the caller substitutes its own image, e.g. NOW for a no-change scene's framing_drift). */
+  noRetry?: (verdict: PeopleIntegrity) => boolean;
+  /** held_object_mismatch (2026-11-06 user decision): retried once ONLY for a scene with an operator direction (continuous /
+   * oneShot / scenario prompt row). Otherwise the first mismatching image is published and the caller rewrites the caption. */
+  retryHeldObject?: boolean;
+  /** 2026-11-06: called before inspection; a returned image (the candidate realigned onto the NOW framing) replaces the
+   * candidate for the inspection and, when it passes, for publishing. null keeps the candidate. Errors keep the candidate. */
+  realign?: (image: string) => Promise<string | null>;
 }): Promise<UniquePeopleResult> {
   let limit=args.maxAttempts??2;
   let last: PeopleIntegrity | undefined, lastImage = '';
   for (let attempt = 0; attempt < limit; attempt++) {
     args.signal?.throwIfAborted();
     const correction = attempt && last ? targetedCorrection(last, { expectedPeople: args.expectedPeople, plannedAction: args.plannedAction, sizeAnchor: args.sizeAnchor, lookNote: args.lookNote }) : '';
-    const image = await args.generate(attempt, correction);
+    const generated = await args.generate(attempt, correction);
+    if (args.unedited?.(generated)) return { image: generated, verdict: { ok: true, sourceCount: null, outputToSource: [], reason: UNEDITED_SOURCE_REASON }, attempts: attempt + 1, unedited: true };
+    let image = generated;
+    if (args.realign) {
+      try { image = (await args.realign(generated)) ?? generated; } catch { args.signal?.throwIfAborted(); image = generated; }
+      args.signal?.throwIfAborted();
+    }
     lastImage = image;
     let verdict: PeopleIntegrity;
     try { verdict = await args.inspect(image); }
@@ -132,15 +165,23 @@ export async function generateUniquePeople(args: {
     }
     args.signal?.throwIfAborted();
     if (verdict.ok === true) return { image, verdict, attempts: attempt + 1 };
+    // 2026-11-08 user: 「最近失敗した検査全部OFFして」. An inspection that could not run (truncated, fetch failed) publishes the image.
+    if (verdict.ok === null && args.publishWhenUnavailable) return { image, verdict: { ...verdict, ok: true, reason: `inspection unavailable (published): ${verdict.reason ?? ''}`.slice(0, 300) }, attempts: attempt + 1 };
+    if (verdict.ok === false && verdict.defect === 'held_object_mismatch' && args.onExhausted === 'skip' && !args.retryHeldObject) return { image, verdict: { ...verdict, ok: true }, attempts: attempt + 1, heldObjectMismatch: true };
     args.rejected(image, verdict, attempt + 1);
     last = verdict;
+    if (verdict.ok === false && args.onExhausted === 'skip' && args.noRetry?.(verdict)) return { skipped: true, defect: rejectionDefect(verdict), verdict, attempts: attempt + 1 };
     // 2026-10-21: a body that does not hang together, or a planned action that is not visible, gets ONE rebuild even where the
     // engine normally runs a single attempt (turbo).
-    if (attempt + 1 >= limit && limit < 2 && (verdict.defect === 'incoherent_body' || verdict.defect === 'action_not_shown' || verdict.defect === 'face_on_back_view' || verdict.defect === 'duplicate_object' || verdict.defect === 'person_too_large' || verdict.defect === 'person_moved' || verdict.defect === 'wrong_person')) limit = 2;
+    if (attempt + 1 >= limit && limit < 2 && (verdict.defect === 'incoherent_body' || verdict.defect === 'action_not_shown' || verdict.defect === 'face_on_back_view' || verdict.defect === 'duplicate_object' || verdict.defect === 'person_too_large' || verdict.defect === 'person_moved' || verdict.defect === 'person_resized' || verdict.defect === 'wrong_person' || (verdict.defect === 'held_object_mismatch' && args.retryHeldObject))) limit = 2;
   }
   // The only rejection that still publishes: the action was not drawn after the rebuild. The caller replaces the subtitle by what is visible.
   if (args.onExhausted === 'skip' && last?.ok === false && last.defect === 'action_not_shown' && lastImage) {
     return { image: lastImage, verdict: { ...last, ok: true }, attempts: limit, actionMismatch: true };
+  }
+  // 2026-11-06: the held object still contradicts the plan after the (operator-direction) retry: publish; the caller rewrites the caption to the observed state.
+  if (args.onExhausted === 'skip' && last?.ok === false && last.defect === 'held_object_mismatch' && lastImage) {
+    return { image: lastImage, verdict: { ...last, ok: true }, attempts: limit, heldObjectMismatch: true };
   }
   if (args.onExhausted === 'skip' && last?.ok === false) return { skipped: true, defect: rejectionDefect(last), verdict: last, attempts: limit };
   // 2026-10-20: an inspection that cannot decide (ok:null) skips the scene too; the capture keeps the previous image instead of failing.

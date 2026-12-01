@@ -12,7 +12,8 @@ const LIST=/^(\s*)([-*]|\d+\.)\s+(.*)$/;
 const BLOCK=/^(```|#{1,6}\s|\s*\||\s*>|\s*([-*]|\d+\.)\s)/;
 export function markdownToHtml(md){
   const lines=String(md).replace(/\r\n?/g,'\n').split('\n');const out=[];let i=0;
-  const cells=l=>l.trim().replace(/^\|/,'').replace(/\|$/,'').split('|').map(c=>c.trim());
+  // GitHub-style: "\|" inside a cell is a literal | (e.g. NOW\|A\|B\|C), not a column break.
+  const cells=l=>l.trim().replace(/^\|/,'').replace(/(?<!\\)\|$/,'').split(/(?<!\\)\|/).map(c=>c.trim().replace(/\\\|/g,'|'));
   while(i<lines.length){
     const line=lines[i];
     if(/^```/.test(line)){const buf=[];i++;while(i<lines.length&&!/^```/.test(lines[i]))buf.push(lines[i++]);i++;out.push('<pre><code>'+escapeHtml(buf.join('\n'))+'</code></pre>');continue;}

@@ -12,7 +12,10 @@ import { withEnglishSpan, withJapaneseSpan } from "./spanFix";
 import { isPastDistance, pastJapaneseText, pastScenePrediction } from "./pastScene";
 import { groundTruthNote, hasBigArmMotion, isWeakScenario, mentionsSeveralPeople, modestMotion, recentPersonPhrase, spanPhrase, synthesizeEmptyRoom, synthesizeScenarios, type PersonInfo } from "./peopleDescribe";
 import { emptyRoomObjectChange, extractObjects, isNoChangeSentence } from "./scenarioGuard";
-import { resolveEmptyScene, resolveRecentPersonScene, type EmptyRoomSceneDecision } from "./emptyRoomDecision";
+import { allPresenceZero, EMPTY_ROOM_STAYS, emptyRoomVariant, emptyScenesNeedingChange, isStaysText, isUnusableRoomChange, resolveEmptyScene, resolveRecentPersonScene, samePlan, type EmptyRoomSceneDecision } from "./emptyRoomDecision";
+import { ACTION_FAMILIES, actionFamily, badJapaneseCaption, familyRepeats, familySentence, inventsObject, offeredFamilies, withHeldObjectFirst, plainCaption, recentSceneActions, recentSceneFamilies, rememberSceneAction, suggestFamilies, type ActionFamily } from "./toneEnforce";
+import { mentionsPerson } from "./scenarioGuard";
+import { createHash } from "node:crypto";
 import { guardRetries, timeBudgetMs, withVlmExtras } from "./rulebook";
 import { findFabricatedObjects, objectReminder, observedObjectContext } from "./objectGuard";
 import { buildExtraSentence, buildSceneExtrasNote, preserveActionConditions, resolveActionPhrase, SCENE_KEYS, serverExtraDescription, type SceneExtras } from "./sceneExtras";
@@ -69,6 +72,8 @@ const JSON_INSTRUCTION =
   "If, and only if, a person is visible: for every person whose arms or hands move, state the FINAL position of BOTH arms/hands " +
   '(e.g. "his right hand leaves the keyboard and picks up the paper on the right while his left hand stays on the keyboard"); ' +
   'describe the resulting pose, never an action added on top of the current pose (no bare "also reaches"). ' +
+  // 2026-11-12 QA: a Rubik's cube on the far desk was "picked up" 6 times; the model drew a second cube in the hand and left the first.
+  "A person only handles objects within arm's reach of where they are now (their own desk, lap, chair or hands); never pick up, turn or use an object on another desk, a shelf or the far side of the room: such an object stays exactly where it is. " +
   "Follow the per-scenario direction and time span, and the People and Tone instructions given above (how far before or after this frame each scenario is, how much people appear or move, how calm or dramatic); a new person may enter only when the People instruction allows it, always from a frame edge or door and never in the middle of the scene. In an empty room nobody enters unless the People instruction allows it. " +
   PAST_SCENE_JSON_RULE +
   "Never change anyone's hairstyle, hair length or hair colour. " +
@@ -137,6 +142,16 @@ export interface PlanTrace {
   model?: string;
   /** Fabricated-person guard outcome (see scenarioGuard.ts). */
   guard?: GuardRecord;
+  /** Caption "air" phrase for this capture (place + atmosphere, e.g. カーテンの吊るされた閑散としたワークスペース); inserted by server.ts. */
+  captionSetting?: string;
+  /** Scene indexes whose caption is a server template (operator extras) and must not get the phrase. */
+  captionSettingSkip?: number[];
+  /** The describe call said the single person faces away, but the planner's scene showed the front: corrected to "toward". */
+  facingCorrected?: boolean;
+  /** People present: action family per scene, whether the planner was re-asked for a repeated family, scenes replaced by a template. */
+  actionFamilies?: { families: string[]; retried: boolean; replaced: number[] };
+  /** Empty room: scenes whose plan was changed for distinctness / the one-unchanged-scene rule, and how. */
+  emptyDistinct?: { changed: Array<{ index: number; source: "planner" | "replan" | "pool" | "kept" }>; keepStays: number | null };
 }
 
 /** Retries after a scenario set invents people in an empty room: rulebook guard.guardRetries (env VLM_GUARD_RETRIES overrides). */
@@ -146,6 +161,90 @@ export interface PlanTrace {
 const NO_PEOPLE_REMINDER =
   "\n\nREMINDER: the frame description shows NO person. Keep objects, lighting and screens exactly as in the input; " +
   "do not write person, people, he, she, they, hand or arm.";
+
+/**
+ * 2026-11-06 (HANDOVER §8-1): empty room -> every scenario a DIFFERENT small change of a visible object. Appended to the planner
+ * prompt when the detector found nobody (the per-scene rules are enforced again after planning: emptyScenesNeedingChange).
+ */
+export const EMPTY_ROOM_VARIETY_NOTE =
+  "\n\nEMPTY ROOM: nobody is in this frame. Give EACH scenario a DIFFERENT small, plausible change of ONE object that is clearly visible in this frame, " +
+  "sized to its time span (AFTER: what has changed by then; BEFORE: the earlier state that led to this frame). Examples: a chair turned or pushed under the desk, " +
+  "a door left ajar, a curtain pushed aside by a draught, a bag slumped or moved, a box shifted, papers pushed askew, a laptop lid tilted. " +
+  "Never the same object with the same change in two scenarios; never an object that is not in this frame; no person. At most ONE scenario may say that nothing changes.";
+
+/** Scene text that can only describe a person seen from the FRONT (face, eyes, glasses on the collar, facing the camera). */
+export const frontFacingEvidence = (scene: string): boolean =>
+  (/\b(?:eyes? (?:are |is )?(?:closed|open|shut|half-closed)|(?:his|her|their) eyes|looking (?:down|downward)|looks (?:down|downward)|gazing (?:down|downward))\b/i.test(String(scene ?? "")) &&
+    !/\bback (?:is )?(?:turned )?(?:to|toward|towards) the camera\b|\bfrom behind\b|\bfacing away\b|\bback of (?:his|her|their|the) head\b/i.test(String(scene ?? ""))) ||
+  /\b(?:facing|faces|faced) (?:the camera|forward|toward the camera|towards the camera|the viewer)\b|\b(?:looking|looks|gazing|gazes) (?:at|into|toward|towards) the camera\b|\b(?:smil\w*|grin\w*|his face|her face|their face|facial)\b|\bglasses (?:hanging|hooked|tucked|clipped)\b[^.]{0,30}\b(?:collar|shirt|neckline|chest)\b|\bfrom the front\b/i.test(String(scene ?? ""));
+/** "…, with their back to the camera" and similar back-view tails removed from a plan. */
+export const withoutBackView = (text: string): string =>
+  String(text ?? "").replace(/,?\s*(?:with (?:their|his|her) back (?:turned )?(?:to|toward|towards) the camera|seen from behind|back of (?:the|their|his|her) head (?:to|toward|towards) the camera)/gi, "").replace(/\s+\./g, ".").trim();
+
+/** Capture key for the per-scene action history: one NOW image = one capture (a re-plan of the same image is the same capture). */
+export const captureKeyOf = (imageDataUrl: string): string => createHash("sha1").update(String(imageDataUrl ?? "")).digest("hex").slice(0, 12);
+
+/** Visible objects text for the action families: what the people hold / wear / sit at (the describe facts). */
+export const peopleObjectsText = (people: PersonInfo[] | undefined): string =>
+  (people ?? []).map((p) => [p.holding, p.worn, p.clothes, p.pose, p.position].filter(Boolean).join(" ")).join(" ");
+
+/**
+ * 2026-11-06 (HANDOVER §8-7): planner note for people-present frames: the families offered per scene (unused by that scene letter in
+ * the last 5 captures, different between scenes) and that scene letter's last plans as a do-not-repeat list.
+ */
+export function actionVarietyNote(sceneCount: number, backView: boolean, objectsText: string, capture: string): string {
+  const sugg = suggestFamilies(sceneCount, backView, objectsText, capture);
+  const families = ACTION_FAMILIES.filter((f) => f.front).map((f) => f.label).join("; ");
+  const lines = sugg.map((list, i) => {
+    const recent = recentSceneActions(i, capture).slice(-15);
+    return `Scenario ${i + 1}: choose from ${list.map((f) => `"${f.label}"`).join(" / ") || "any family above"}.` +
+      (recent.length ? ` Scenario ${i + 1} recently showed (do not repeat): ${recent.map((x) => `"${x.replace(/"/g, "'").slice(0, 90)}"`).join(" | ")}.` : "");
+  });
+  return "\n\nACTION VARIETY: each scenario's action must come from a DIFFERENT everyday action family, one the same scenario has not shown recently. " +
+    `Families: ${families}. Use a family that needs an object only when that object is visible. ` +
+    "Avoid holding an object against the chest, reaching to the side and plain leaning forward: they were used far too often. " +
+    (backView ? "The person is seen from behind: express the action with the arms and upper body, readable from behind; no face, eyes or gaze, no hands in front of the chest. " : "") +
+    lines.join(" ");
+}
+
+/** Validates one re-planned empty-room change: a real change of an object named in the scene, distinct from `used`, no person/light/screen. */
+export function validEmptyChange(text: string, scene: string, used: readonly string[]): boolean {
+  const t = String(text ?? "").trim();
+  if (t.length < 12 || t.length > 300 || /[\u3040-\u30ff\u4e00-\u9fff]/.test(t)) return false;
+  if (isStaysText(t) || isUnusableRoomChange(t) || mentionsPerson(t) || withoutLightingChanges(t) !== t) return false;
+  if (inventsObject(t, scene, [])) return false;
+  return !used.some((u) => samePlan(u, t));
+}
+
+/** One short text call: a different small change for each listed empty scene (null on any failure). */
+async function replanEmptyScenes(args: { scene: string; scenes: Array<{ index: number; distance: number }>; used: string[]; signal?: AbortSignal }): Promise<Map<number, string> | null> {
+  const prompt =
+    `An empty room seen by a fixed camera: "${args.scene.replace(/"/g, "'").slice(0, 500)}". ` +
+    `Write one small, plausible physical change of ONE object named in that description for each scenario below, a different object or change for each. ` +
+    `No person, no lighting, no screen content; never an object that is not named. Already used (do not repeat): ${args.used.map((u) => `"${u.replace(/"/g, "'")}"`).join(" | ") || "none"}. ` +
+    args.scenes.map((s) => `Scenario ${s.index + 1}: ${Math.abs(s.distance)} seconds ${s.distance < 0 ? "BEFORE this frame (describe the earlier state that led to the photo)" : "AFTER this frame"}.`).join(" ") +
+    ` Answer JSON {"changes":[{"scenario":1,"change":"one English sentence"}]}.`;
+  try {
+    const res = await fetch(`${OLLAMA_URL}/api/generate`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ model: VLM_MODEL, prompt, stream: false, think: false, format: "json", keep_alive: PHASE_KEEP_ALIVE,
+        options: { temperature: 0.6, num_predict: 300, num_ctx: sharedOllamaContextLength() } }),
+      signal: args.signal ? AbortSignal.any([args.signal, AbortSignal.timeout(25000)]) : AbortSignal.timeout(25000),
+    });
+    if (!res.ok) return null;
+    const parsed = JSON.parse(((await res.json()) as OllamaGenerateResponse).response || "{}");
+    const out = new Map<number, string>();
+    for (const c of Array.isArray(parsed?.changes) ? parsed.changes : []) {
+      const i = Number(c?.scenario) - 1;
+      if (args.scenes.some((s) => s.index === i) && typeof c?.change === "string") out.set(i, c.change.trim());
+    }
+    return out;
+  } catch (error) {
+    if (args.signal?.aborted) throw error;
+    return null;
+  }
+}
 
 export async function planScenariosLocal(args: {
   imageDataUrl: string;
@@ -175,11 +274,36 @@ export async function planScenariosLocal(args: {
   sceneExtras?: SceneExtras;
   /** Model to call instead of Ollama (Gemini path). */
   llm?: PlannerLlm;
+  /** History-based intents of future scenes without an operator direction (historyIntent.ts): they replace the planner's text. */
+  historyIntents?: Partial<Record<"gen_a" | "gen_b" | "gen_c", { goal: string; goalJa: string; en: string; caption: string }>>;
 }): Promise<ScenarioResult[]> {
   const body = buildPlanRequestBody(args.prompt, args.imageDataUrl);
   if (args.people && args.people.length > 0) {
     body.prompt = groundTruthNote(args.people, args.detector?.count) + "\n\n" + body.prompt;
   }
+  const captureKey = captureKeyOf(args.imageDataUrl);
+  const peopleCount = args.people?.length ?? 0;
+  let backViewPeople = (args.people ?? []).some((p) => p.facing === "away");
+  const familyObjects = peopleObjectsText(args.people);
+  // QA 2026-11-06 15:46:24 A: the woman was ALREADY scratching her head in NOW; "scratches the back of the head" showed nothing new.
+  // Families of the people's current pose / holding (sitting itself is not an action) are never proposed and are rejected as repeats.
+  const nowFamilies = new Set((args.people ?? []).map((p) => actionFamily(`The person ${[p.pose, p.holding].filter(Boolean).join(", ").replace(/\b(?:seated|sitting|sits|standing|stands)\b(?: (?:in|on|at) (?:a|an|the) (?:\w+ )?(?:chair|stool|seat|desk|table|sofa))?/gi, "")}.`)).filter((f) => f !== "other" && f !== "static"));
+  // Objects of this frame for the empty-room changes: the planner's scene text BEFORE person text is removed (live 2026-11-06 15:28:
+  // "A cluttered office desk with two monitors, a keyboard ...; a person ..." became "An empty room." and no change was possible),
+  // plus the belongings named by the describe call (detector.raw).
+  let rawPlannerScene = "";
+  const describedBelongings = Array.from(String(args.detector?.raw ?? "").matchAll(/"name"\s*:\s*"([^"]{1,60})"/g), (m) => m[1]).join(", ");
+  const objectSceneOf = (sceneNow: string) => [sceneNow, rawPlannerScene, describedBelongings].filter(Boolean).join(". ");
+  // Recent person drawn into an empty frame: the action comes from the action-family pool (back-view variants, unused by that scene
+  // letter recently, different between scenes) instead of the three canned phrases (peopleDescribe.recentPersonPhrase).
+  let recentFamilies: ActionFamily[][] | null = null;
+  const recentPhrase = (i: number): string => {
+    recentFamilies ??= suggestFamilies(args.scenarioCount, true, objectSceneOf(""), captureKey, 1);
+    const f = recentFamilies[i]?.[0];
+    return f ? familySentence(f, "The person", true, objectSceneOf("")).replace(/^The person /, "").replace(/\.$/, "") : recentPersonPhrase(i);
+  };
+  if (peopleCount > 0 && args.scenarioCount > 1) body.prompt += actionVarietyNote(args.scenarioCount, backViewPeople, familyObjects, captureKey);
+  else if (args.detector?.person === false && args.scenarioCount > 1) body.prompt += EMPTY_ROOM_VARIETY_NOTE;
   const planStarted = Date.now();
   let planCalls = 0;
   const MAX_PLAN_ATTEMPTS = Math.max(
@@ -198,6 +322,7 @@ export async function planScenariosLocal(args: {
   let detectorRetried = false;
   let objectRetried = false;
   let armRetried = false;
+  let familyRetried = false;
   const detectedPerson = args.detector?.person === true;
   const allow = args.allowPerson === true || detectedPerson;
   // The short detector call is more reliable than the long planner: when it says nobody is there, a person named in
@@ -255,7 +380,7 @@ export async function planScenariosLocal(args: {
   }
   /** Replace every extra's scene by the server-written one (only where a person really is in the frame). */
   const applyServerExtras = (list: ScenarioResult[], personThere: boolean): ScenarioResult[] => {
-    if (Object.keys(extrasResolved).length === 0) return list;
+    if (Object.keys(extrasResolved).length === 0) return applyHistoryIntents(list, personThere);
     if (!personThere) {
       for (const key of Object.keys(extrasResolved)) {
         extrasStatusMap[key] = "ignored: frame empty";
@@ -277,14 +402,34 @@ export async function planScenariosLocal(args: {
       return { ...s, prediction_prompt: en, scenario_description: `${spanPhrase(dists[i] ?? 30)} ${en.charAt(0).toLowerCase()}${en.slice(1)}` };
     });
     extrasState = st;
-    return out;
+    return applyHistoryIntents(out, personThere);
+  };
+  /** History intents (2026-11-06): future scenes without an operator direction, people present. The detailed action is the
+   * prediction_prompt; the short caption becomes the display sentence (translated like every other scene). */
+  const appliedIntents: NonNullable<GuardRecord["historyIntent"]> = {};
+  const intentKeyAt = (i: number) => { const key = SCENE_KEYS[i]; return key && args.historyIntents?.[key] && !extrasResolved[key] ? key : undefined; };
+  const applyHistoryIntents = (list: ScenarioResult[], personThere: boolean): ScenarioResult[] => {
+    if (!args.historyIntents || !personThere) return list;
+    const dists = args.sceneDistances ?? [30, 30, -30];
+    return list.map((s, i) => {
+      const key = intentKeyAt(i);
+      if (!key || s.skipped) return s;
+      const it = args.historyIntents![key]!;
+      appliedIntents[key] = it;
+      console.error(`[intent] ${key}: goal "${it.goal}" -> ${it.en}`);
+      return { ...s, prediction_prompt: it.en, scenario_description: `${spanPhrase(dists[i] ?? 30)} ${it.caption.charAt(0).toLowerCase()}${it.caption.slice(1)}` };
+    });
   };
   const finishWith = async (list: ScenarioResult[]): Promise<ScenarioResult[]> => {
+    if (args.trace?.guard && Object.keys(appliedIntents).length) args.trace.guard.historyIntent = { ...appliedIntents };
     // The leading time span comes from each scene's signed distance, not from the model (before and after translation).
     const spanDists = args.sceneDistances ?? [30, 30, -30];
     // Empty room: a scene that would ask for no change ("The pipes remain exactly as in the input", or nothing left after the
     // lighting filter) becomes one small change of a movable object in the frame; the no-change text only when none exists.
     const emptyFrame = sceneEmpty(list[0]?.scene_now ?? "") && !detectedPerson;
+    // Planner's own text per scene (lighting removed) and the scenes it declared unchanged: used by the distinctness step below.
+    const plannerKept = list.map((x) => withoutLightingChanges(x.prediction_prompt));
+    const plannerNoChange = new Set(list.flatMap((x, i) => (isStaysText(plannerKept[i]) && String(x.prediction_prompt ?? "").trim() ? [i] : [])));
     list = list.map((x, i) => {
       const kept = withoutLightingChanges(x.prediction_prompt);
       const emptyFinal = emptyFrame && !personScene(i);
@@ -292,7 +437,7 @@ export async function planScenariosLocal(args: {
       if (emptyFrame && personScene(i) && decision) {
         // G-24 gate is authoritative also in a scene that draws the recent person: when objectAllowed=false the planner's own
         // object changes ("the bin shifts / is opened", joined as "..., while ...") are dropped; only the person's quiet motion stays.
-        const r = resolveRecentPersonScene({ decision, kept, personOnly: `The person ${recentPersonPhrase(i)}.` });
+        const r = resolveRecentPersonScene({ decision, kept, personOnly: `The person ${recentPhrase(i)}.` });
         if (r !== kept) console.error(`[empty-room] scene ${i + 1}: object change dropped (${decision.objectBlockedReason}); person-only motion`);
         return { ...x, prediction_prompt: r };
       }
@@ -311,6 +456,7 @@ export async function planScenariosLocal(args: {
       }
       return { ...x, prediction_prompt: kept || 'Keep the scene exactly as in the input.' };
     });
+    if (emptyFrame) list = await distinctEmptyScenes(list, plannerKept, plannerNoChange, spanDists);
     // G-26: a past scene keeps the EARLIER state ("was originally A, now B" -> "A"; no "then/will" tail).
     list = list.map((x, i) => {
       if (x.skipped || !isPastDistance(spanDists[i])) return x;
@@ -319,6 +465,11 @@ export async function planScenariosLocal(args: {
       return { ...x, prediction_prompt: p };
     });
     const spanned = list.map((x, i) => ({ ...x, scenario_description: x.skipped ? "" : withEnglishSpan(x.prediction_prompt, spanDists[i] ?? 30) }));
+    // Caption "air" (空気感): the place + atmosphere phrase for this capture, made in parallel with the translation (display text only).
+    // Local (Ollama) planning only: the paid Gemini path gets no extra call.
+    const settingPromise = !args.llm && list.some((x) => !x.skipped)
+      ? describeCaptionSetting(list[0]?.scene_now ?? "", args.detector?.count ?? args.people?.length, args.signal, args.llm)
+      : Promise.resolve(null);
     const out = (await translateDisplayTextToJapanese(spanned, args.signal, args.llm,process.env.VLM_SKIP_OVERRIDDEN_TRANSLATIONS==='true'?extrasOverrides:undefined)).map((x, i) => ({
       ...x,
       scenario_description: isPastDistance(spanDists[i])
@@ -339,9 +490,69 @@ export async function planScenariosLocal(args: {
     extrasOverrides.forEach((ja, i) => {
       if (out[i]) out[i] = { ...out[i], scenario_description: ja };
     });
+    // Place + atmosphere phrase: only RECORDED here. server.ts inserts it after Tone enforcement / back-view fallbacks, which rewrite the
+    // captions (and would drop it); operator extras keep their own text (captionSettingSkip).
+    const captionSetting = await settingPromise;
+    if (captionSetting && args.trace) {
+      args.trace.captionSetting = captionSetting;
+      args.trace.captionSettingSkip = [...extrasOverrides.keys()];
+    }
     // Skipped empty-room scenes carry no text at all (never a "remains the same" sentence).
     out.forEach((x, i) => { if (list[i]?.skipped) out[i] = { ...x, prediction_prompt: "", scenario_description: "", skipped: list[i].skipped }; });
     if (args.emptyRoomScenes && emptyFrame && args.trace?.guard) args.trace.guard.emptyRoom = args.emptyRoomScenes;
+    // Per-scene action history (people present): the next captures' do-not-repeat list and family ban.
+    list.forEach((x, i) => { if (!x.skipped && x.prediction_prompt && (peopleCount > 0 || detectedPerson || (emptyFrame && personScene(i)))) rememberSceneAction(i, x.prediction_prompt, captureKey); });
+    return out;
+  };
+  /**
+   * Empty room (HANDOVER §8-1): at most ONE scene stays unchanged (the NOW photo), unless every scene has Presence 0; no two scenes
+   * say the same thing. A scene that must change takes, in order: the planner's own change for it, one re-plan text call (local
+   * only; the paid path makes no extra call), a deterministic per-scene room change from the pool; else it stays as it is.
+   */
+  const distinctEmptyScenes = async (list: ScenarioResult[], plannerKept: string[], plannerNoChange: Set<number>, dists: number[]): Promise<ScenarioResult[]> => {
+    const scene = objectSceneOf(list[0]?.scene_now ?? "");
+    const candidates = list.flatMap((x, i) => (!x.skipped && !personScene(i) ? [i] : []));
+    const allStaysAllowed = allPresenceZero(args.emptyRoomScenes, list.length);
+    const plan = emptyScenesNeedingChange({ texts: list.map((x) => x.prediction_prompt), candidates, plannerNoChange, decisions: args.emptyRoomScenes, allStaysAllowed });
+    const changed: Array<{ index: number; source: "planner" | "replan" | "pool" | "kept" }> = [];
+    const out = list.map((x) => ({ ...x }));
+    // The one unchanged scene uses the fixed sentence, so the image step returns the NOW photo (editPrompt.isEmptyRoomNoChange).
+    if (plan.keepStays !== null && out[plan.keepStays].prediction_prompt !== EMPTY_ROOM_STAYS) out[plan.keepStays] = { ...out[plan.keepStays], prediction_prompt: EMPTY_ROOM_STAYS };
+    if (plan.change.length === 0) {
+      if (args.trace) args.trace.emptyDistinct = { changed, keepStays: plan.keepStays };
+      return out;
+    }
+    const usedExcept = (i: number) => out.flatMap((x, j) => (j !== i && !x.skipped && !(plan.change.includes(j) && !changed.some((c) => c.index === j)) ? [x.prediction_prompt] : []));
+    const setText = (i: number, text: string, source: "planner" | "replan" | "pool") => {
+      out[i] = { ...out[i], prediction_prompt: text };
+      changed.push({ index: i, source });
+      if (args.emptyRoomScenes?.[i]) { args.emptyRoomScenes[i].skipped = false; delete args.emptyRoomScenes[i].skipReason; }
+    };
+    // 1) the planner's own change for that scene (dropped earlier by the object gate)
+    for (const i of plan.change) {
+      const own = plannerKept[i];
+      if (own && own !== out[i].prediction_prompt && validEmptyChange(own, scene, usedExcept(i))) setText(i, own, "planner");
+    }
+    // 2) one re-plan (local text call)
+    let left = plan.change.filter((i) => !changed.some((c) => c.index === i));
+    if (left.length && !args.llm) {
+      const re = await replanEmptyScenes({ scene, scenes: left.map((i) => ({ index: i, distance: dists[i] ?? 30 })), used: out.flatMap((x, j) => (left.includes(j) || x.skipped ? [] : [x.prediction_prompt])), signal: args.signal });
+      for (const i of left) {
+        const t = re?.get(i);
+        if (t && validEmptyChange(t, scene, usedExcept(i))) setText(i, t, "replan");
+      }
+    }
+    // 3) deterministic pool variant per scene
+    left = plan.change.filter((i) => !changed.some((c) => c.index === i));
+    for (const i of left) {
+      const used = usedExcept(i);
+      const v = emptyRoomVariant(scene, dists[i] ?? 30, i, used, list[0]?.foreground_object ?? undefined)
+        ?? (() => { const c = emptyRoomObjectChange(scene, list[0]?.foreground_object, dists[i] ?? 30, i + 1); return c && !used.some((u) => samePlan(u, c)) ? c : null; })();
+      if (v) setText(i, v.replace(/:\s+(?:its|their|the) earlier [^.]*\./i, "."), "pool");
+      else changed.push({ index: i, source: "kept" });
+    }
+    console.error(`[empty-room] distinct scenes: ${changed.map((c) => `${"ABC"[c.index] ?? c.index + 1}=${c.source}`).join(", ")}; unchanged scene: ${plan.keepStays === null ? "-" : "ABC"[plan.keepStays]}`);
+    if (args.trace) args.trace.emptyDistinct = { changed, keepStays: plan.keepStays };
     return out;
   };
   const fabricatedPerAttempt: number[][] = [];
@@ -387,6 +598,23 @@ export async function planScenariosLocal(args: {
     if (scenarios.length >= args.scenarioCount) {
       const picked = scenarios.slice(0, args.scenarioCount);
       const scene = picked[0]?.scene_now ?? "";
+      rawPlannerScene = scene;
+      // What the people are doing in NOW per the planner's own scene text ("sits at a desk scratching her head", "chin resting on his hand"):
+      // those families are "already true" and rejected for every scene, including the past one (15-46-24 A, 15-41-45 C).
+      for (const m of scene.matchAll(/\b(?:scratching|rubbing|drinking|sipping|typing|writing|stretching|yawning|leaning (?:back|forward|over)|holding [^,.;]{1,30} (?:to|against) (?:his|her|their) chest|(?:his|her|their) chin (?:resting|propped|on)[^,.;]{0,20}|resting (?:his|her|their) chin[^,.;]{0,20}|on (?:the|a|his|her|their) phone|looking at (?:the|a|his|her|their) phone)[^,.;]{0,30}/gi)) {
+        const f = actionFamily(`The person is ${m[0]}.`);
+        if (f !== "other" && f !== "static") nowFamilies.add(f);
+      }
+      // 2026-11-06 15:37:50: describe said facing "away", but the planner saw the front ("looking down with glasses hanging from his shirt
+      // collar") and the NOW photo shows the face: the back view was invented. Front-only evidence in the scene text wins for a single
+      // person; "with their back to the camera" is removed from the plans and the person's facing is corrected (downstream prompts use it).
+      if (peopleCount === 1 && args.people![0].facing === "away" && frontFacingEvidence(scene)) {
+        console.error(`[guard] facing: describe said away but the scene shows the front ("${scene.slice(0, 100)}"); back view dropped`);
+        args.people![0].facing = "toward";
+        backViewPeople = false;
+        for (const x of picked) x.prediction_prompt = withoutBackView(x.prediction_prompt);
+        if (args.trace) args.trace.facingCorrected = true;
+      }
       const bad = findFabricatedScenarios(scene, picked, allow, detectorEmpty);
       fabricatedPerAttempt.push(bad);
       if (detectedPerson && isUnoccupied(scene) && !detectorRetried && canRetry() && !(args.people && args.people.length > 0)) {
@@ -431,6 +659,19 @@ export async function planScenariosLocal(args: {
         const words = Array.from(new Set(objFab.flatMap((f) => f.words)));
         console.error(`[guard] fabricated objects in scenarios ${objFab.map((f) => `${f.index + 1}:${f.words.join("/")}`).join(", ")} -> retry once`);
         body.prompt = body.prompt + objectReminder(objectContext, words);
+        continue;
+      }
+      // Action families (people present, HANDOVER §8-7): a family the same scene letter used in the last 5 captures, or another
+      // scene of this capture, is rejected: one re-ask naming unused families, then a family template (below).
+      const familySkip = new Set(picked.flatMap((_, i) => ((SCENE_KEYS[i] && extrasResolved[SCENE_KEYS[i]] && extrasWillApply) || intentKeyAt(i) ? [i] : [])));
+      const withNow = (reps: ReturnType<typeof familyRepeats>, plans: string[]) => [...reps, ...plans.flatMap((p, i) => (!familySkip.has(i) && !reps.some((r) => r.index === i) && nowFamilies.has(actionFamily(p)) ? [{ index: i, family: actionFamily(p), why: "recent" as const }] : []))];
+      const famRep = peopleCount > 0 && bad.length === 0 ? withNow(familyRepeats(picked.map((x) => x.prediction_prompt), captureKey, familySkip), picked.map((x) => x.prediction_prompt)) : [];
+      // The paid (Gemini) path makes no extra planner call for this: the template below handles a repeat.
+      if (famRep.length > 0 && !familyRetried && !args.llm && canRetry()) {
+        familyRetried = true;
+        const sugg = suggestFamilies(picked.length, backViewPeople, familyObjects, captureKey);
+        console.error(`[guard] repeated action family: ${famRep.map((r) => `${r.index + 1}:${r.family}(${r.why})`).join(", ")} -> retry once`);
+        body.prompt += "\n\nREPEATED ACTION: " + famRep.map((r) => `Scenario ${r.index + 1} repeated "${ACTION_FAMILIES.find((f) => f.id === r.family)?.label ?? r.family}"; use one of: ${sugg[r.index].map((f) => `"${f.label}"`).join(" / ")}.`).join(" ");
         continue;
       }
       // Repeated scenarios: one re-ask; if still repeated in an empty room, vary with scene-object templates.
@@ -487,6 +728,34 @@ export async function planScenariosLocal(args: {
         });
         console.error(`[guard] fabricated objects replaced by modest motions (no people record): ${objFab.map((f) => f.index + 1).join(",")}`);
       }
+      // Family still repeated after the re-ask (checked after every other replacement above): a template of an unused family (actor named by clothes when several people are there).
+      const famReplaced: number[] = [];
+      if (peopleCount > 0 && bad.length === 0) {
+        const still = withNow(familyRepeats(final.map((x) => x.prediction_prompt), captureKey, familySkip), final.map((x) => x.prediction_prompt));
+        if (still.length) {
+          // Per scene: offered families not used by that letter recently (suggestFamilies with a large per-scene count gave scene A the whole pool).
+          const poolFor = (i: number) => { const banned = recentSceneFamilies(i, 5, captureKey); const all = offeredFamilies(backViewPeople, familyObjects); const fresh = all.filter((f) => !banned.has(f.id) && !nowFamilies.has(f.id)); return fresh.length ? fresh : all; };
+          const actorOf = (): string => {
+            if (peopleCount < 2) return "The person";
+            const p = (args.people ?? []).find((x) => x.facing === "away") ?? args.people![0];
+            return p?.clothes ? `The person in the ${p.clothes}` : p?.position ? `The person at the ${p.position}` : "The person";
+          };
+          for (const r of still) {
+            const others = new Set(final.map((x, j) => (j === r.index ? "" : actionFamily(x.prediction_prompt))));
+            const pick = poolFor(r.index).find((f) => !others.has(f.id) && f.id !== r.family);
+            if (!pick) continue;
+            const t = familySentence(pick, actorOf(), backViewPeople, familyObjects) + (peopleCount > 1 ? " Everybody else stays exactly as they are." : "");
+            const lead = (final[r.index].scenario_description.match(/^[^,]{0,40},/) ?? ["Shortly after,"])[0];
+            const shown = t.replace(/\s*Everybody else stays exactly as they are\.$/, "");
+            final = final.map((x, j) => (j === r.index ? { ...x, prediction_prompt: t, scenario_description: `${lead} ${shown.charAt(0).toLowerCase()}${shown.slice(1)}` } : x));
+            famReplaced.push(r.index);
+          }
+          if (famReplaced.length) console.error(`[guard] repeated action family after retry: scenes ${famReplaced.map((i) => i + 1).join(",")} replaced by unused-family templates`);
+        }
+      }
+      // One person holding an object (describe `holding`): a two-hand / other-object plan puts it down first (15:48:18 A).
+      if (peopleCount === 1) final = final.map((x, i) => (familySkip.has(i) ? x : { ...x, prediction_prompt: withHeldObjectFirst(x.prediction_prompt, args.people![0].holding) }));
+      if (args.trace && peopleCount > 0) args.trace.actionFamilies = { families: final.map((x) => actionFamily(x.prediction_prompt)), retried: familyRetried, replaced: famReplaced };
       // Recent person drawn into an empty frame: exactly ONE person whose quiet motion is the main clause of every scene;
       // planner text that only describes the environment becomes a subordinate clause.
       const recentDraw = args.allowPerson === true && args.detector?.person === false && sceneEmpty(scene);
@@ -495,7 +764,7 @@ export async function planScenariosLocal(args: {
         final = final.map((x, i) => {
           if (!personScene(i)) return x;
           const pred = x.prediction_prompt;
-          const phrase = recentPersonPhrase(i);
+          const phrase = recentPhrase(i);
           if (mentionsSeveralPeople(pred)) {
             const t = `The person ${phrase}.`;
             console.error(`[guard] recent person: several people named in scenario ${i + 1}; replaced by a one-person scene`);
@@ -566,6 +835,7 @@ export async function planScenariosLocal(args: {
 
   if (lastGood) {
     const lastScene = lastGood[0]?.scene_now ?? "";
+    rawPlannerScene ||= lastScene;
     const bad = findFabricatedScenarios(lastScene, lastGood, allow, detectorEmpty);
     if (args.trace) {
       args.trace.guard = { people: args.people, planMs: Date.now() - planStarted, planCalls, extras: extrasState, extrasStatus: extrasStatusMap, detector: args.detector, occupancySource: occupancySourceOf(!isUnoccupied(lastScene) && lastScene.length > 0, args.detector?.person), detectorRetried, unoccupied: isUnoccupied(lastScene) && !detectedPerson, attempts: fabricatedPerAttempt.length, fabricatedPerAttempt, replaced: bad, scene: lastScene, recentPersonAllowed: args.allowPerson === true };
@@ -622,6 +892,8 @@ export async function translateActionPhrase(text: string, signal?: AbortSignal, 
   const prompt =
     "Translate the COMPLETE Japanese instruction into a concise English action phrase. Preserve every verb, object, support surface, left/right/both-hand position, grip and held-object condition; never reduce multiple clauses to the first action. " +
     "〜たまま / 〜まま means the person keeps that state while doing the main action (座ったまま = stays seated, 立ったまま = keeps standing); 〜ながら means while; 〜ずに means without. " +
+    // 2026-11-06 17:27 B: 「…人に後ろからのぞき込まれる」 was translated with the roles swapped ("peers from behind the person ...").
+    "PASSIVE: 「Xに〜される / 〜られる / 〜まれる」 means X does the action TO the person in the photo; keep that direction (「白いシャツの人に後ろからのぞき込まれる」 -> \"is peered at from behind by a person in a white shirt, who leans in over their shoulder\"). " +
     "Screen/image left, right or center identifies the person in the image, never an anatomical hand. If the instruction says one hand or the other hand, keep those unspecified; do not assign left or right. Return the verb phrase without a person subject. " +
     (pose ? `The person is currently ${String(pose).replace(/[^A-Za-z ,-]/g, " ").trim().slice(0, 40)}. ` : "") +
     'e.g. 「立ち上がってる」 -> "stands up from the chair", 「帰ろうとしている」 -> "gets ready to leave and heads for the exit", 「椅子に座ったまま机を見る」 -> "stays seated on the chair and looks down at the desk", 「机に片手を置く」 -> "places one hand on the desk". ' +
@@ -847,16 +1119,148 @@ let requireJapaneseCaptions=false;
 export const setRequireJapaneseCaptions=(value:boolean)=>{requireJapaneseCaptions=value;};
 /** Glossary for the caption translation (2026-10-21: "カメラの背中を向いて", 前傾 -> "前を向いて", untranslated "blink"). */
 export const CAPTION_GLOSSARY =
-  'Glossary: "with their back to the camera" -> 背を向けて (never カメラの背中); "leans forward" -> 前かがみになる; "stretches" -> 伸びをする; "blinks" -> まばたきをする; "rolls the shoulders" -> 肩を回す; "reaches to the side" -> 横へ手を伸ばす. Write ONE short natural sentence; translate every English word, never leave Latin words in the sentence. ';
+  'Glossary: "with their back to the camera" -> 背を向けて (never カメラの背中); "leans forward" -> 前かがみになる; "stretches" -> 伸びをする; "blinks" -> まばたきをする; "rolls the shoulders" -> 肩を回す; "leans back in the chair" -> 椅子の背にもたれる; "scratches the head" -> 頭をかく, "scratches the neck" -> 首をかく (never かゆがる); "Everybody else stays exactly as they are" -> leave it out; "reaches to the side" -> 横へ手を伸ばす; "man" -> 男性 and "woman" -> 女性 (never 男子 / 女子 for adults); "the person" -> 人物 (never その人). Keep the object of every verb (write what is put down, picked up or opened: 「ボトルを机に置く」, never 「机に置く」). Plain form only (〜する / past 〜していた), never です・ます. Write ONE short natural sentence; translate every English word, never leave Latin words in the sentence. ';
+/**
+ * 2026-11-06: captions read as a bare action list ("机の上のノートパソコンを開く。") — "too bland". User's direction: not longer, not a pile
+ * of onomatopoeia, but the PLACE and its 空気感 a still image can evoke ("カーテンの吊るされた閑散としたワークスペースで…").
+ * Display text only; the English prediction_prompt that drives the image is untouched. The 4B model ignored a long "also add the setting"
+ * rule inside the translation call (checked 2026-11-06), so the setting phrase is made by ONE separate short call per capture
+ * (same place for A/B/C) and inserted after the time span of each caption.
+ */
+// The 4B model wrote a feature list when asked for a free phrase, so it only PICKS from closed lists (copied exactly) and the phrase is
+// composed here: <fixture><mood><mood><place>, e.g. カーテンの吊るされた + 閑散とした + ワークスペース.
+export const CAPTION_PLACES = ['ワークスペース', 'オフィス', '部屋', 'ロフト', 'スタジオ', '作業場', 'ラボ', '倉庫'] as const;
+export const CAPTION_FIXTURES = ['カーテンの吊るされた', '配管のむき出しの', 'ガラスの仕切りのある', 'モニターの並ぶ', '窓の大きな', '箱の積まれた', '観葉植物のある', '机の並ぶ', '棚の並ぶ'] as const;
+export const CAPTION_MOODS_QUIET = ['閑散とした', 'がらんとした', '人気のない', 'ひっそりとした', '静まり返った'] as const;
+export const CAPTION_MOODS_LIVELY = ['にぎやかな', 'ざわついた'] as const;
+export const CAPTION_LIGHTS = ['薄暗い', '明るい', '淡い光に包まれた', '柔らかな光の差し込む', '青白い光の'] as const;
+// '使い込まれた' removed (QA 2026-11-06 15:42:51: "使い込まれた部屋" read oddly for an office).
+export const CAPTION_LOOKS = ['雑然とした', '整然とした', '無機質な', '殺風景な', '生活感のある'] as const;
+export function captionSettingPrompt(sceneEn: string, peopleCount: number | undefined): string {
+  return (
+    'Describe the place in this description by CHOOSING one value per field from the lists. Copy the Japanese words exactly. Choose only what the description actually shows; "" when nothing fits; never guess. ' +
+    `"place": ${CAPTION_PLACES.join('／')}. ` +
+    `"fixture" (one notable fixture clearly present): ${CAPTION_FIXTURES.join('／')}. ` +
+    `"crowd" (how many people): ${[...CAPTION_MOODS_QUIET, ...CAPTION_MOODS_LIVELY].join('／')}. ` +
+    `"light" (a dark room -> 薄暗い, a bright one -> 明るい): ${CAPTION_LIGHTS.join('／')}. ` +
+    `"look" (state of the objects and surfaces): ${CAPTION_LOOKS.join('／')}. ` +
+    (typeof peopleCount === 'number' ? `People visible in the frame: ${peopleCount}. ` : '') +
+    `Description: "${sceneEn.replace(/"/g, "'").slice(0, 500)}"\n` +
+    'Output JSON {"place":"","fixture":"","crowd":"","light":"","look":""} only.'
+  );
+}
+/**
+ * The fixture is taken from the scene text itself by keyword (priority order, first hit), not from the model: the 4B model skipped the curtains
+ * in a scene that named them and could name fixtures that are not there. No keyword -> no fixture.
+ */
+export function fixtureFromScene(sceneEn: string): (typeof CAPTION_FIXTURES)[number] | '' {
+  const s = String(sceneEn ?? '').toLowerCase();
+  const rules: Array<[RegExp, (typeof CAPTION_FIXTURES)[number]]> = [
+    [/curtain/, 'カーテンの吊るされた'],
+    [/\b(exposed|visible)\b[^.;]{0,30}\b(pipes?|ducts?|ductwork)\b|\b(pipes?|ductwork)\b/, '配管のむき出しの'],
+    [/glass (partitions?|walls?|panels?)/, 'ガラスの仕切りのある'],
+    [/\b(large|big|tall|floor-to-ceiling)\b[^.;]{0,20}\bwindows?\b/, '窓の大きな'],
+    [/\b(boxes|crates|cardboard)\b/, '箱の積まれた'],
+    [/\b(plants?|greenery)\b/, '観葉植物のある'],
+    [/\b(shelf|shelves|shelving)\b/, '棚の並ぶ'],
+    [/\b(monitors?|screens?|displays?)\b/, 'モニターの並ぶ'],
+    [/\b(desks?|tables?)\b/, '机の並ぶ'],
+  ];
+  return rules.find(([re]) => re.test(s))?.[1] ?? '';
+}
+const pickOne = <T extends string>(list: readonly T[], v: unknown): T | undefined => (typeof v === 'string' ? list.find((x) => x === v.trim()) : undefined);
+/**
+ * Composes <fixture><crowd><light or look><place> from the model's picks (at most two atmosphere words: the crowd word, then the light, else the look).
+ * Facts beat the model: nobody in the frame -> a quiet crowd word is guaranteed (a lively one is replaced); 1-3 people -> no lively word and
+ * no "人気のない"; 4+ people -> no quiet word. Nothing usable from the model, or no atmosphere word at all -> null (the caption stays as translated).
+ */
+export function composeCaptionSetting(picked: unknown, peopleCount?: number): string | null {
+  const p = (picked ?? {}) as { place?: unknown; fixture?: unknown; crowd?: unknown; light?: unknown; look?: unknown };
+  const pickedPlace = pickOne(CAPTION_PLACES, p.place);
+  const fixture = pickOne(CAPTION_FIXTURES, p.fixture) ?? '';
+  let crowd: string = pickOne([...CAPTION_MOODS_QUIET, ...CAPTION_MOODS_LIVELY], p.crowd) ?? '';
+  const light = pickOne(CAPTION_LIGHTS, p.light) ?? '';
+  const look = pickOne(CAPTION_LOOKS, p.look) ?? '';
+  if (!pickedPlace && !fixture && !crowd && !light && !look) return null;
+  const quiet = (m: string) => (CAPTION_MOODS_QUIET as readonly string[]).includes(m);
+  const lively = (m: string) => (CAPTION_MOODS_LIVELY as readonly string[]).includes(m);
+  if (peopleCount === 0) { if (!quiet(crowd)) crowd = CAPTION_MOODS_QUIET[0]; }
+  else if (typeof peopleCount === 'number' && peopleCount >= 4) { if (quiet(crowd)) crowd = ''; }
+  else if (typeof peopleCount === 'number' && (lively(crowd) || crowd === '人気のない')) crowd = '';
+  const words = [crowd, light || look].filter(Boolean);
+  if (words.length === 0) return null;
+  // No place picked: desks -> 作業場 ("机の並ぶ…作業場"), otherwise 部屋.
+  return `${fixture}${words.join('')}${pickedPlace ?? (fixture === '机の並ぶ' ? '作業場' : '部屋')}`;
+}
+/** One short text call for the setting phrase of a capture; null on any failure (the caption then stays as translated). */
+export async function describeCaptionSetting(sceneEn: string, peopleCount: number | undefined, signal?: AbortSignal, llm?: PlannerLlm): Promise<string | null> {
+  if (!sceneEn.trim()) return null;
+  const prompt = captionSettingPrompt(sceneEn, peopleCount);
+  try {
+    let raw: string;
+    if (llm) {
+      raw = await llm.text(prompt, signal);
+    } else {
+      const res = await fetch(`${OLLAMA_URL}/api/generate`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          model: VLM_MODEL,
+          prompt,
+          stream: false,
+          think: false,
+          format: "json",
+          keep_alive: process.env.OLLAMA_KEEP_ALIVE ?? "0",
+          options: { temperature: 0.3, num_predict: 96, num_ctx: sharedOllamaContextLength() },
+        }),
+        signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(20000)]) : AbortSignal.timeout(20000),
+      });
+      if (!res.ok) return null;
+      raw = ((await res.json()) as OllamaGenerateResponse).response || "{}";
+    }
+    const parsed = JSON.parse(raw || "{}");
+    const picked = parsed && typeof parsed === 'object' ? parsed : {};
+    // A usable model answer is required (without one: no setting); then the fixture comes from the scene text (see fixtureFromScene).
+    if (!composeCaptionSetting({ ...picked, fixture: '' }, peopleCount)) return null;
+    return composeCaptionSetting({ ...picked, fixture: fixtureFromScene(sceneEn) }, peopleCount);
+  } catch {
+    return null;
+  }
+}
+/** "30秒後、〜" -> "30秒後、<setting>で、〜". Text without a leading time span, or already naming the place, is returned unchanged. */
+export function insertCaptionSetting(description: string, setting: string | null | undefined): string {
+  description = plainCaption(description);
+  if (!setting || !description) return description;
+  const m = description.match(/^((?:[0-9０-９]+分)?[0-9０-９]+秒[後前]、)(.*)$/s);
+  if (!m || !m[2].trim() || m[2].startsWith(setting)) return description;
+  // "部屋は空で、…" would repeat what the setting phrase already says (an empty room): drop that clause.
+  const rest = m[2].replace(/^(?:部屋|室内|空間)は(?:空|無人)(?:で|であり|のまま|になっており)、/, '').trim();
+  return `${m[1]}${setting}で、${rest || m[2]}`;
+}
 const CAPTION_FIXES: Array<[RegExp, string]> = [
   [/カメラの背中を向いて/g, '背を向けて'], [/カメラに背中を向けて/g, '背を向けて'], [/カメラの背中/g, '背中'],
   [/的同时/g, 'と同時に'], [/同时/g, '同時に'], [/股上/g, '膝の上'],
   [/\bblinks?\b/gi, 'まばたき'], [/\bblinking\b/gi, 'まばたき'],
+  [/[；;]\s*/g, '。'],
+  // QA 2026-11-06: adults are 男性 / 女性 (never 男子 / 女子); stiff その人 -> 人物.
+  [/目をかゆがり/g, '目をこすり'], [/目をかゆがる/g, '目をこする'], [/頭をかゆがり/g, '頭をかき'], [/頭をかゆがる/g, '頭をかく'], [/首をかゆがり/g, '首をかき'], [/首をかゆがる/g, '首をかく'],
+  [/男子/g, '男性'], [/女子/g, '女性'], [/その人物/g, '人物'], [/その人(?=[はがのをに])/g, '人物'],
 ];
+/**
+ * A transitive verb whose object was dropped in translation (「机の上に置く。」: what is put down?). Checked per clause; the caption is
+ * re-translated once when one is found (translateDisplayTextToJapanese).
+ */
+/** Odd nominalised / -garu forms the 4B model produces (「かゆがり」, 「うれしげに」): the caption is re-translated once. */
+export const captionOddForm = (text: string): boolean => /[ぁ-ん](?:がり|がって|げに)(?:[、。]|ながら|つつ)|かゆが/.test(String(text ?? ""));
+export function captionMissingObject(text: string): boolean {
+  const clauses = String(text ?? '').replace(/^(?:[0-9０-９]+分)?[0-9０-９]+秒[前後]、/, '').split(/[、。]/).map((c) => c.trim()).filter(Boolean);
+  return clauses.some((c) => /(?:置く|置いた|置いていた|取る|取った|手に取る|持ち上げる|持ち上げた|拾う|拾い上げる|下ろす|動かす|動かした|渡す|開ける|開けた|閉じる|閉めた|押す|押した|引く|引いた|片づける|しまう)$/.test(c) && !/を/.test(c));
+}
 /** Mechanical clean-up of a translated caption (glossary leftovers); never changes a clean Japanese sentence. */
 export function fixJapaneseCaption(text: string): string {
   let out = String(text ?? '');
   for (const [re, to] of CAPTION_FIXES) out = out.replace(re, to);
+  out = plainCaption(out);
   // A caption cut off mid-sentence ("…姿勢はややリラックスしており、頭は。"): the dangling clause is dropped.
   out = out.replace(/、[^、。]{0,12}(は|が|を|に|で|と|も|の)。$/, '。');
   return out;
@@ -912,7 +1316,7 @@ export async function translateDisplayTextToJapanese(
     if (!Array.isArray(items) || items.length !== subset.items.length) throw new Error("item count mismatch");
     const descriptions=subset.restore(items).map((d)=>typeof d==='string'?(retried&&requireJapaneseCaptions?fixJapaneseCaption(d).replace(/[A-Za-z]{4,}/g,'').replace(/\s{2,}/g,' '):fixJapaneseCaption(d)):d);
     // 2026-10-21: captions are always Japanese. A translation that came back with no Japanese at all (or failed, below) is retried once.
-    if(!retried&&requireJapaneseCaptions&&(descriptions.some((d,i)=>typeof d==='string'&&d.trim()&&(/[A-Za-z]{5,}/.test(d)||/[时这个们说为进还对关开动头问间门机场]/.test(d)||!/[\u3040-\u30ff\u4e00-\u9fff]/.test(d))&&!displayOverrides.has(i))||(typeof out?.scene==='string'&&out.scene.trim()&&!/[぀-ヿ一-鿿]/.test(out.scene)))){
+    if(!retried&&requireJapaneseCaptions&&(descriptions.some((d,i)=>typeof d==='string'&&d.trim()&&(/[A-Za-z]{5,}/.test(d)||captionMissingObject(d)||captionOddForm(d)||badJapaneseCaption(d)||/[时这个们说为进还对关开动头问间门机场]/.test(d)||!/[\u3040-\u30ff\u4e00-\u9fff]/.test(d))&&!displayOverrides.has(i))||(typeof out?.scene==='string'&&out.scene.trim()&&!/[぀-ヿ一-鿿]/.test(out.scene)))){
       console.warn('vlmClient: translation returned non-Japanese text; retrying once');
       return translateDisplayTextToJapanese(scenarios,signal,llm,displayOverrides,true);
     }

@@ -93,3 +93,20 @@ test('a person drawn too large gets one rebuild with the size anchor even on a s
   assert.equal(calls.length,2);assert.match(calls[1],/too large or too close/);assert.equal((r as any).skipped,true);assert.equal((r as any).defect,'person_too_large');
   assert.match(targetedCorrection({ok:false,sourceCount:0,outputToSource:[],reason:'person_too_large: x',defect:'person_too_large'} as any,{sizeAnchor:'ANCHOR'}),/ANCHOR/);
 });
+
+test('no-change scene (Tone < 0.15): the first framing_drift rejection stops without a retry so the caller shows NOW', async () => {
+  const drift: PeopleIntegrity = { ok: false, sourceCount: 0, outputToSource: [], reason: 'framing_drift: output frame differs from the source (scale 0.900)', defect: 'framing_drift' };
+  const calm = (tone: number) => (v: PeopleIntegrity) => v.defect === 'framing_drift' && tone < 0.15;
+  let generated = 0, inspected = 0; const rejected: number[] = [];
+  const result = await generateUniquePeople({ generate: async () => { generated++; return 'zoomed'; }, inspect: async () => { inspected++; return drift; }, rejected: (_i, _v, a) => { rejected.push(a); }, maxAttempts: 2, onExhausted: 'skip', noRetry: calm(0) });
+  assert.equal(generated, 1); assert.equal(inspected, 1); assert.deepEqual(rejected, [1]);
+  assert.ok('defect' in result && result.defect === 'framing_drift' && result.attempts === 1);
+  // A scene with real change (Tone 0.65) keeps the retry.
+  generated = 0;
+  const moving = await generateUniquePeople({ generate: async () => { generated++; return 'zoomed'; }, inspect: async () => drift, rejected: () => {}, maxAttempts: 2, onExhausted: 'skip', noRetry: calm(0.65) });
+  assert.equal(generated, 2); assert.ok('defect' in moving && moving.attempts === 2);
+  // Another defect on a calm scene keeps the retry too.
+  generated = 0;
+  await generateUniquePeople({ generate: async () => { generated++; return 'x'; }, inspect: async () => ({ ...drift, defect: 'incoherent_body' }), rejected: () => {}, maxAttempts: 2, onExhausted: 'skip', noRetry: calm(0) });
+  assert.equal(generated, 2);
+});

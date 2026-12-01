@@ -33,7 +33,7 @@ export interface BrowserDisplayFadeBatch {captureId:string;completedAtMs:number}
 export interface BrowserDisplaySnapshot {
  schema:1;revision:string;displayStatus?:BrowserDisplayStatus;screen:{id:string;label:string;accent:string};
  scenarioOverride?:{runId:string;source:import('./browserOutputs').BrowserOutputSource};
- view?:{visible:boolean;labels:boolean;subtitles:boolean;fade:boolean;fadeMode?:BrowserFadeMode;fadeDurationMs?:number;blackHoldMs?:number;fadeOnImageChange?:boolean;faceBlur?:{enabled:boolean;strengthPx:number}};
+ view?:{visible:boolean;labels:boolean;subtitles:boolean;fade:boolean;fadeMode?:BrowserFadeMode;fadeDurationMs?:number;blackHoldMs?:number;fadeOnImageChange?:boolean;faceBlur?:{enabled:boolean;strengthPx:number};noise?:{enabled:boolean;strength:number}};
  fadeBatch?:BrowserDisplayFadeBatch;
  clock:{serverNowMs:number;worldNowMs:number;rate:number;scope:string;known?:boolean};
  content:BrowserDisplayContent|null;selection:BrowserDisplaySelection;

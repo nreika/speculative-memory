@@ -55,8 +55,12 @@ export const DEFECT_TYPES = [
   'person_too_large',
   // Mechanical check (2026-10-21): the person was enlarged / pulled to another place compared with NOW
   'person_moved',
+  // Mechanical check (2026-11-06): the person was redrawn smaller / bigger / shifted within a short span (pulled back)
+  'person_resized',
   // Mechanical check (2026-10-21): the person drawn into an empty room does not look like the recently seen person
   'wrong_person',
+  // Mechanical check (2026-11-06): the planned put-down / pick-up of an object contradicts what the output hands hold
+  'held_object_mismatch',
   'other',
 ] as const;
 export type DefectType = (typeof DEFECT_TYPES)[number];

@@ -10,6 +10,7 @@ import express from 'express';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import net from 'node:net';
+import {lanPeerOk} from './network/lanPeer.mjs';
 import {fileURLToPath} from 'node:url';
 import {ScenarioFormatError} from './operatorScenario';
 
@@ -60,12 +61,13 @@ export function parseMultipart(body:Buffer,contentType:string):{fields:Record<st
 }
 
 /** Basename only; anything outside [A-Za-z0-9_. -] becomes "_"; must start with a letter/digit; extension lower-cased. */
-export function sanitizeFilename(raw:string,allowed:string[]):string|null{
- const base=String(raw).split(/[\\/]/).pop()!.trim();
+/** unicode: keep letters/digits of any script (image files named in Japanese, referenced as-is by ref_image rows). */
+export function sanitizeFilename(raw:string,allowed:string[],unicode=false):string|null{
+ const base=String(raw).normalize('NFC').split(/[\\/]/).pop()!.trim();
  const dot=base.lastIndexOf('.');if(dot<=0)return null;
  const ext=base.slice(dot).toLowerCase();if(!allowed.includes(ext))return null;
- let stem=base.slice(0,dot).replace(/[^A-Za-z0-9_. -]/g,'_').replace(/\.{2,}/g,'_').slice(0,100).trim();
- if(!/^[A-Za-z0-9]/.test(stem))stem='f'+stem;
+ let stem=base.slice(0,dot).replace(unicode?/[^\p{L}\p{N}\p{M}_. -]/gu:/[^A-Za-z0-9_. -]/g,'_').replace(/\.{2,}/g,'_').slice(0,100).trim();
+ if(!(unicode?/^[\p{L}\p{N}]/u:/^[A-Za-z0-9]/).test(stem))stem='f'+stem;
  return stem+ext;
 }
 const cleanText=(value:unknown,max:number,label:string,required:boolean)=>{
@@ -107,12 +109,11 @@ export function createScenarioSubmissions(options:{root:string;library:Library;n
   if(images.length>SUBMIT_LIMITS.images)throw new SubmitError(400,`At most ${SUBMIT_LIMITS.images} images`);
   const assets:{name:string;base64:string}[]=[],seen=new Set<string>();
   for(const image of images){
-   const safe=sanitizeFilename(image.filename,['.png','.jpg','.jpeg']);if(!safe)throw new SubmitError(400,`${image.filename.slice(0,60)}: images must be .png (or .jpg/.jpeg)`);
+   const safe=sanitizeFilename(image.filename,['.png','.jpg','.jpeg'],true);if(!safe)throw new SubmitError(400,`${image.filename.slice(0,60)}: images must be .png (or .jpg/.jpeg)`);
    if(image.data.length>SUBMIT_LIMITS.imageBytes)throw new SubmitError(413,`${safe} exceeds 5 MB`);
    const isPng=image.data.subarray(0,8).equals(PNG_MAGIC),isJpeg=image.data.length>3&&image.data[0]===0xff&&image.data[1]===0xd8&&image.data[2]===0xff;
    if(safe.endsWith('.png')?!isPng:!isJpeg)throw new SubmitError(400,`${safe} is not a real ${safe.endsWith('.png')?'PNG':'JPEG'} image`);
-   // The CSV format only references .png files (scenario_csv.py image rows); a JPEG could never be used by the plan.
-   if(!safe.endsWith('.png'))throw new SubmitError(400,`${safe}: scenario image rows only accept PNG; convert it to .png`);
+   // image rows need .png; ref_image rows also take .jpg/.jpeg (the CSV checker reports a JPEG named by an image row).
    if(seen.has(safe.toLowerCase()))throw new SubmitError(400,`Duplicate image name ${safe}`);seen.add(safe.toLowerCase());
    assets.push({name:safe,base64:image.data.toString('base64')});
   }
@@ -191,6 +192,7 @@ export function createScenarioSubmissions(options:{root:string;library:Library;n
 export type ScenarioSubmissions=ReturnType<typeof createScenarioSubmissions>;
 
 function privatePeer(address=''){
+ if(lanPeerOk(address))return true;
  address=address.replace(/^::ffff:/,'');
  if(address==='::1'||address.startsWith('127.'))return true;
  if(net.isIP(address)===4){const [a,b]=address.split('.').map(Number);return a===100&&b>=64&&b<=127;}

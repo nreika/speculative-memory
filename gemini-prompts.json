@@ -30,7 +30,7 @@
       "descriptionLanguageRule": "Write scenario_description in Japanese and begin each one with the exact time phrase of its own scenario, followed by a comma: {{DESCRIPTION_PHRASES}} - always keep that exact time phrase.",
       "sceneControls": {
         "notes": [
-          "Edit the sentences only. 'below' = the band applies while the value is below it; the last band of each list has no limit. For distanceScale the value is the time span in seconds (the absolute distance, 5..600) and {{DISTANCE}} is replaced by that time span (e.g. 30 seconds); it applies to scenarios both before and after the frame."
+          "Edit the sentences only. 'below' = the band applies while the value is below it; the last band of each list has no limit. For distanceScale the value is the time span in seconds (the absolute distance, 5..86400) and {{DISTANCE}} is replaced by that time span (e.g. 30 seconds); it applies to scenarios both before and after the frame."
         ],
         "distanceScale": [
           {

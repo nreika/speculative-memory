@@ -66,6 +66,7 @@ export interface ArchiveScene {
   sourceFrameRestoration?:unknown;
   assetOnlyExecution?:unknown;
   turboCandidate?:unknown;
+  framingRealign?:unknown;
   localImageEngine?:string;
   turboFullFrameReason?:string;
   sceneKey: string;
@@ -107,13 +108,14 @@ export interface ArchiveScene {
   refFrames?: Array<{ captureId: string; file: string; time: string; orientation: string; reason: string }>;
 }
 
-/** Human-readable time position of a scene: "+150s", "2分30秒先の未来", "2 minutes 30 seconds into the future". */
+/** Human-readable time position of a scene: "+150s", "2分30秒先の未来", "2 minutes 30 seconds into the future", "24時間先の未来". */
 export function temporalLabels(distanceSec: number) {
   const abs = Math.abs(Math.round(distanceSec));
-  const m = Math.floor(abs / 60);
+  const h = Math.floor(abs / 3600);
+  const m = Math.floor((abs % 3600) / 60);
   const s = abs % 60;
-  const ja = (m ? `${m}分` : '') + (s || !m ? `${s}秒` : '');
-  const en = [m ? `${m} minute${m === 1 ? '' : 's'}` : '', s || !m ? `${s} second${s === 1 ? '' : 's'}` : '']
+  const ja = (h ? `${h}時間` : '') + (m ? `${m}分` : '') + (s || !abs ? `${s}秒` : '');
+  const en = [h ? `${h} hour${h === 1 ? '' : 's'}` : '', m ? `${m} minute${m === 1 ? '' : 's'}` : '', s || !abs ? `${s} second${s === 1 ? '' : 's'}` : '']
     .filter(Boolean)
     .join(' ');
   if (abs === 0) return { temporalOffset: '+0s', temporalLabelJa: '現在', temporalLabelEn: 'now' };

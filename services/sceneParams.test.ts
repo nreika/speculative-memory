@@ -40,7 +40,8 @@ test('normalizeSceneParams: clamps (5-300 s, integer; 0-1) and accepts numeric s
     tone: 1,
     emptyRoomPersonChance: 0.3,
   });
-  assert.equal(normalizeSceneParams({ futureDistanceSec: 9999 }).futureDistanceSec, 300);
+  assert.equal(normalizeSceneParams({ futureDistanceSec: 9999 }).futureDistanceSec, 9999);
+  assert.equal(normalizeSceneParams({ futureDistanceSec: 99999 }).futureDistanceSec, 86400);
   assert.equal(normalizeSceneParams({ futureDistanceSec: 12.6 }).futureDistanceSec, 13);
   assert.equal(normalizeSceneParams({ futureDistanceSec: '120', presence: '0.5' }).futureDistanceSec, 120);
   assert.equal(normalizeSceneParams({ presence: '0.5' }).presence, 0.5);
@@ -224,7 +225,7 @@ test('image edit prompt: a new person is never allowed, whatever the presence (G
 });
 
 // ---------------------------------------------------------------------------
-// Per-scene temporal distance (sceneDistancesSec, signed seconds, -600..+600)
+// Per-scene temporal distance (sceneDistancesSec, signed seconds, -86400..+86400)
 // ---------------------------------------------------------------------------
 
 test('sceneDistancesSec: parsed per scene, signed, in gen_a / gen_b / gen_c order', () => {
@@ -237,19 +238,22 @@ test('sceneDistancesSec: parsed per scene, signed, in gen_a / gen_b / gen_c orde
   assert.equal(p.tone, 0.2);
 });
 
-test('sceneDistancesSec: |d| is clamped to 5..600, the sign is kept, 0 becomes +5', () => {
+test('sceneDistancesSec: |d| is clamped to 5..86400, the sign is kept, 0 becomes +5', () => {
   assert.equal(clampSignedDistanceSec(0), 5);
   assert.equal(clampSignedDistanceSec(-0), 5);
   assert.equal(clampSignedDistanceSec(1), 5);
   assert.equal(clampSignedDistanceSec(-1), -5);
   assert.equal(clampSignedDistanceSec(4.4), 5);
   assert.equal(clampSignedDistanceSec(-4), -5);
-  assert.equal(clampSignedDistanceSec(601), 600);
-  assert.equal(clampSignedDistanceSec(-99999), -600);
+  assert.equal(clampSignedDistanceSec(601), 601);
+  assert.equal(clampSignedDistanceSec(3601), 3601);
+  assert.equal(clampSignedDistanceSec(86401), 86400);
+  assert.equal(clampSignedDistanceSec(86400), 86400);
+  assert.equal(clampSignedDistanceSec(-99999), -86400);
   assert.equal(clampSignedDistanceSec(12.6), 13);
   assert.equal(clampSignedDistanceSec(-12.4), -12);
-  assert.deepEqual(normalizeSceneParams({ sceneDistancesSec: [0, -1, 9999] }).sceneDistancesSec, [5, -5, 600]);
-  assert.deepEqual(normalizeSceneParams({ sceneDistancesSec: [-0.2, 3, -700] }).sceneDistancesSec, [5, 5, -600]);
+  assert.deepEqual(normalizeSceneParams({ sceneDistancesSec: [0, -1, 9999] }).sceneDistancesSec, [5, -5, 9999]);
+  assert.deepEqual(normalizeSceneParams({ sceneDistancesSec: [-0.2, 3, -700] }).sceneDistancesSec, [5, 5, -700]);
 });
 
 test('sceneDistancesSec: absent or invalid -> old futureDistanceSec N as [+N, +N, -N] (default N = 30)', () => {
@@ -257,7 +261,7 @@ test('sceneDistancesSec: absent or invalid -> old futureDistanceSec N as [+N, +N
   assert.deepEqual(fb(undefined), [30, 30, -30]);
   assert.deepEqual(fb({}), [30, 30, -30]);
   assert.deepEqual(fb({ futureDistanceSec: 120 }), [120, 120, -120]);
-  assert.deepEqual(fb({ futureDistanceSec: 9999 }), [300, 300, -300]); // old 5..300 clamp still applies to N
+  assert.deepEqual(fb({ futureDistanceSec: 99999 }), [86400, 86400, -86400]); // 5..86400 clamp applies to N
   assert.deepEqual(fb({ futureDistanceSec: 1 }), [5, 5, -5]);
   // invalid arrays fall back as a whole (never partly), to N when given, else to the default
   assert.deepEqual(fb({ sceneDistancesSec: [10, 20] }), [30, 30, -30]); // too short

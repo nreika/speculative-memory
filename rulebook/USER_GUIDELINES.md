@@ -305,3 +305,35 @@
 - 再生中に始まった生成は capture-events の行に scenarioRun {runId, scenarioId, csvSha} を持つ。
 - TIME HISTORY は時間軸に沿って「SCN-SIMPLE-001 16:36:26–16:40:26」の帯を出し、クリックで複製 CSV と .json の内容を表示する。同じ scenario id で sha256 が違う回は「(修正版)」。
 - 終了（end 行）は Stop と同じ復元（出力割り当て・設定・生成の一時停止は開始前の値）をし、直前に読み込んでいたシナリオ（既定 SCN-001.csv）を読み直して待機状態に戻る。
+
+## G-28 OUTPUT の文章に「参照画像の人」と書かない。参照画像の人物の見た目を文章にする
+- 日付: 2026-11-06（17:0x）
+- 原文:「OUTPUTのDescriptionに「参照画像の人」とは絶対載せないで。黒い服を着た女性とか参照画像の内容を文章にして」
+- 原文:「参照画像のDescriptionの件はプロンプトガイドラインにはんえいさせておいて」
+- 意味: 画面に出る文章（字幕・場面の説明）に「参照画像の人／人物／女性」「参照写真の…」などの語を出さない。オペレーターの指示やシナリオの prompt 行にその語があれば、その場面の参照画像に写っている人物の見た目（服・髪など）を日本語の文にして置き換える。例:「参照画像の人に後ろからのぞき込まれる」→「長い茶色の髪で黒いシャツを着た人に後ろからのぞき込まれる」。
+- 置き換えは計画の前に行うので、字幕だけでなく画像用の英語の動作文と計画にも、同じ見た目の説明が入る（英語: "a person with long brown hair wearing a black shirt"）。
+- 参照画像の人物の読み取りに性別の欄は無いので、性別は推測で書かない（服と髪で書く）。服・髪が辞書で訳せないときはローカル AI で短く訳す。どれも使えないときは「もう一人の人物」（「参照画像」の語は決して出さない）。
+- 反映先: server/generation/referencePersonText.ts（REFERENCE_WORD、referencePersonJa、referencePersonLabel）、server.ts（参照画像の人物を読み取った直後に sceneExtras を置き換える）、server/generation/sceneExtras.ts（clothesJa: dark grey → 濃いグレーの）。
+- エンジン用の文: 置き換え後の日本語の指示から作る英語の動作文（例: "The person in the dark grey t-shirt is observed from behind by a person with long brown hair wearing a black shirt."）。
+
+## G-29 「片手を振る」は、手を開いて手首を軸に左右に振ること
+- 日付: 2026-11-06（16:3x）
+- 原文:「片手を振るというのは、手をパーにして手首を軸に左右に振ることを指します」
+- 意味: 手を振る指示（片手／右手／左手を（左右に）振る）は、手を開いて手のひらを前に向け、肩の横で手首を軸に左右に振る動作として描く。
+- 反映先: server/generation/sceneExtras.ts（ACTION_DICT と WAVE_EN）。
+- エンジン用の文: "waves one hand: the hand is raised beside the shoulder, fingers open and the palm facing forward, swinging left and right from the wrist"（右手・左手はそれぞれ "the right hand" / "the left hand"）。
+
+## G-30 指示が無い場面は、History から人物が次にしたいことを予測して詳しく描く
+- 日付: 2026-11-06（16:4x）
+- 原文:「指示が入力されていないときは、Historyから登場人物が次にしたい行動を予測して詳細にプロンプトを記述して生成を行ってね。」
+- 意味: オペレーターの指示・シナリオの prompt 行が無い未来の場面（A/B）で人が写っているとき、History（直近の観察）と今の人物・物から、人物の目的（何をしようとしているか）を推定し、その目的に向かう次の一歩を詳しく書く（誰が、どの手で、どの見えている物を、両手の最後の位置、姿勢、頭と視線の向き）。時間距離が長いほど目的に近づける。Tone の大きさに合わせる。オペレーターの指示があればそちらが優先。
+- 守ること: 新しい人を足さない・二重にしない（G-01）、芝居がかった動きにしない、今写っていない物を使わない（History にしか出ない物は無くなっているかもしれない）、後ろ向きの人の顔・目・視線を書かない（G-02）。過去の場面（C）は G-26 のまま。
+- 反映先: server/generation/historyIntent.ts（予測の依頼と検査）、server/generation/vlmClient.ts（applyHistoryIntents、動作の系統の使い回しから除外）、server.ts（intentScenes / predictHistoryIntents、Tone の書き直しなどから除外する intentAt、MAIN のノート「History から予測した目的: …」）。ローカルの Ollama で1回（課金なし）。
+- エンジン用の文: 予測した2〜3文の動作（例: "The person in the blue shirt keeps the left hand on the keyboard and lifts the right hand to the touchpad; seated, head slightly lowered toward the screen."）。字幕は短い1文から作る。
+
+## G-31 構図の検査で落とすのは拡大・縮小だけ。位置がずれただけなら落とさない
+- 日付: 2026-11-06（16:58、却下画像を全部見たあと）
+- 原文:「拡大されているやつ以外は変に見えなかったよ」
+- 意味: 生成画像が元の写真より上下左右にずれただけ（6〜19%）なら変に見えないので却下しない。拡大・縮小（6%超）と回転（2°超）、人物の拡大（person_resized）は従来どおり却下する。
+- 反映先: server/generation/combinedInspection.ts（FRAMING_LIMITS.shift 0.04 → 0.20）。構図の補正（framingRealign / frame-align.py --realign）は元の写真で隙間を埋めない（埋めると境目の線が出た、2026-11-06 16:25 の「謎の枠」）。
+- 関連: ユーザーは却下された画像を自分で確認する（「却下された画像は逐一このチャットに送信して」）。

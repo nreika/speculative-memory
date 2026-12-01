@@ -511,8 +511,10 @@ test('recent person path: one person, quiet motion as the main clause, environme
     imageDataUrl: IMG, prompt: 'p', scenarioCount: 3, allowPerson: true, sceneDistances: [30, 30, -25],
     detector: { person: false, count: 0, elapsedMs: 5 }, people: [],
   });
-  assert.equal(out[0].prediction_prompt, `The person ${recentPersonPhrase(0)}, while the container is pushed slightly forward.`);
-  assert.equal(out[1].prediction_prompt, `The person ${recentPersonPhrase(1)}.`);   // several people named -> one-person scene
+  // 2026-11-06: the recent person's action comes from the action-family pool (back-view variants), not recentPersonPhrase.
+  assert.match(out[0].prediction_prompt, /^The person .+, with their back to the camera, while the container is pushed slightly forward\.$/);
+  assert.match(out[1].prediction_prompt, /^The person .+, with their back to the camera\.$/);   // several people named -> one-person scene
+  assert.notEqual(out[0].prediction_prompt.split(',')[0], out[1].prediction_prompt.split(',')[0]);
   assert.equal(out[2].prediction_prompt, 'The person sits quietly.');               // already about the person: kept
   assert.ok(mentionsSeveralPeople('Two people look at each other.') && !mentionsSeveralPeople('The person turns.'));
   // subject is added only because the English sentence is about the person and the Japanese lost it ("容器が" is not touched)

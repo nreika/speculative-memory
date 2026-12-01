@@ -48,7 +48,8 @@ test('mechanical duplicate check: objects named in the action are counted in the
  assert.equal(body.images.length,2);assert.deepEqual(body.format.properties.objectCounts.required,['bottle']);assert.ok(body.format.required.includes('objectCounts'));
  assert.match(body.prompt,/OBJECT COUNTS/);
  assert.equal(bad.ok,false);assert.equal(bad.defect,'duplicate_object');assert.match(bad.reason,/bottle: 1 -> 2/);
- answer={people:[person],duplicateObject:false,objectCounts:{bottle:{original:1,output:1}}};
+ // 2026-11-06: the action picks the bottle up, so the passing case shows it held (empty hands would be held_object_mismatch).
+ answer={people:[{...person,rightHand:{...hand,contact:'held_object'},handPositions:['side','right hand holding the blue bottle']}],duplicateObject:false,objectCounts:{bottle:{original:1,output:1}}};
  assert.equal((await inspectAndCaption(img,img,1,15,[],undefined,img,[],'The person picks up the blue bottle and holds it.',false)).ok,true);
  answer={people:[person],duplicateObject:false};
  const none=await inspectAndCaption(img,img,1,15,[],undefined,img,[],'The person stretches both arms forward.',true);

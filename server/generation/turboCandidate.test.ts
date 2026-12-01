@@ -186,3 +186,31 @@ test('production adapter uploads face plus every reference and preserves two sou
  const m=await mocked(false,false,true,true,false,false,false,{faceImage:params.sceneImage,faceCrop:crops[0],referenceImages:[params.sceneImage,params.sceneImage,params.sceneImage],referenceCrops:[crops[1]]});
  try{await m.request;const g=m.graph();assert.equal(g['21'].inputs.x,1);assert.equal(g['24'].inputs.x,40);assert.deepEqual(g['5'].inputs['images.image_5'],['29',0]);assert.equal(Object.keys(g['5'].inputs).filter(k=>k.startsWith('images.image_')).length,5);assert.deepEqual(m.stats(),{prompts:1,detectorCalls:0});}finally{await fs.rm(m.dir,{recursive:true,force:true});}
 });
+
+// 2026-11-22: a hung ComfyUI failed 125 captures in a row because this path never reported its timeouts to comfyWatchdog.
+test('production reports a generation timeout and a success to the ComfyUI watchdog', async () => {
+ for (const completes of [false, true]) {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'turbo-watchdog-'));
+  const notes: string[] = [];
+  const cpu = async (q: any) => {
+   if (q.op === 'prepare') { await fs.writeFile(q.output, 'prepared'); return { transform: { source_width: 1280, source_height: 720 }, prepareMs: 1 }; }
+   if (q.op === 'restore') return { imageBase64: Buffer.from('restored-frame').toString('base64'), restoreMs: 1 };
+   return {};
+  };
+  const http: typeof fetch = async (input) => {
+   const url = String(input);
+   if (url.endsWith('/upload/image')) return Response.json({ name: 'uploaded.png' });
+   if (url.endsWith('/prompt')) return Response.json({ prompt_id: 'id-1' });
+   if (url.endsWith('/history/id-1')) return Response.json(completes ? { 'id-1': { status: { completed: true }, outputs: { '11': { images: [{ filename: 'native.png' }] } } } } : {});
+   if (url.includes('/view?')) return new Response('native');
+   if (url.endsWith('/queue') || url.endsWith('/interrupt')) return Response.json({ queue_running: [], queue_pending: [] });
+   throw Error('Unexpected HTTP ' + url);
+  };
+  const { test: _t, ...request } = params as any;
+  const run = generateTurboProduction({ ...request, compositionMode: 'full-frame', sourceActors: undefined, expectedPeople: undefined },
+   { config: { url: 'http://127.0.0.1:8001', python: 'unused', worker: path.join(dir, 'worker.py'), artifactDir: dir, pollMs: 1, timeoutMs: 50 }, cpu, fetch: http,
+     watchdog: { noteTimeout() { notes.push('timeout'); }, noteSuccess() { notes.push('success'); } } }, { LOCAL_IMAGE_ENGINE: 'qwen21-turbo' });
+  if (completes) { await run; assert.deepEqual(notes, ['success']); }
+  else { await assert.rejects(run, /Turbo generation timeout/); assert.deepEqual(notes, ['timeout']); }
+ }
+});

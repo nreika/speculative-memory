@@ -3,11 +3,11 @@ import type {OperatorSettings,OperatorSettingsSnapshot} from './operatorState';
 /** One control-panel setting per scenario cue, shaped exactly like a settings.apply patch. */
 export type ScenarioSettingsPatch=
  {mode:'manual'|'timer'|'chain'}|{intervalSec:number}|{presence:number}|{tone:number}|{emptyRoomPersonChance:number}|
- {scenes:Partial<Record<'a'|'b'|'c',{distanceSec?:number;continuousPersonReferenceIds?:string[];oneShotPersonReferenceIds?:string[];presence?:number;tone?:number}>>};
+ {scenes:Partial<Record<'a'|'b'|'c',{distanceSec?:number;continuous?:string;oneShot?:string;continuousPersonReferenceIds?:string[];oneShotPersonReferenceIds?:string[];presence?:number;tone?:number}>>};
 export type ScenarioHold='pause'|'resume';
 export interface ScenarioSettingsChange{settings?:ScenarioSettingsPatch;hold?:ScenarioHold}
 const plain=(v:unknown):v is Record<string,any>=>!!v&&typeof v==='object'&&!Array.isArray(v);
-const ranges:Record<string,[number,number]>={intervalSec:[5,3600],presence:[0,1],tone:[0,1],emptyRoomPersonChance:[0,1],distanceSec:[-3600,3600]};
+const ranges:Record<string,[number,number]>={intervalSec:[5,3600],presence:[0,1],tone:[0,1],emptyRoomPersonChance:[0,1],distanceSec:[-86400,86400]};
 const finite=(v:unknown,key:string)=>{const [low,high]=ranges[key];if(typeof v!=='number'||!Number.isFinite(v)||v<low||v>high)throw Error(`Scenario ${key} is out of range (${low}..${high})`);};
 /** Load-time shape check; settings.apply still performs the authoritative validation at run time. */
 export function validateScenarioSettingsChange(raw:ScenarioSettingsChange):ScenarioSettingsChange{
@@ -24,6 +24,7 @@ export function validateScenarioSettingsChange(raw:ScenarioSettingsChange):Scena
   const [field,item]=Object.entries(row)[0];
   if(field==='distanceSec'||field==='presence'||field==='tone')finite(item,field);
   else if(field==='continuousPersonReferenceIds'||field==='oneShotPersonReferenceIds')personReferenceIds(item);
+  else if(field==='continuous'||field==='oneShot'){if(typeof item!=='string'||item.length>4000||field==='oneShot'&&!item)throw Error(`Scenario ${field} must be text up to 4000 characters`);}
   else throw Error('Invalid scenario scene setting');
  }else throw Error('Invalid scenario setting');
  return structuredClone(raw);
@@ -71,7 +72,11 @@ export function createOperatorScenarioSettings(options:{state:StatePort;checkPer
    const list=items(change.settings!);
    const refs=list.filter(item=>item.endsWith('PersonReferenceIds')).flatMap(item=>personReferenceIds(read(change.settings as unknown as OperatorSettings,item)));
    if(refs.length&&options.checkPersonReferences){const missing=await options.checkPersonReferences(refs);if(missing.length)throw Error('Unknown person reference IDs: '+missing.join('|'));}
-   const result=await apply(run,change.settings as Record<string,any>,'settings');
+   let data=change.settings as Record<string,any>;
+   // A second one_shot for the same scene before the next generation is added on a new line, not replaced (same as the old scenario-only queue).
+   const shot=list.find(item=>/^scenes\.[abc]\.oneShot$/.test(item));
+   if(shot){const current=read((await options.state.readSettingsSnapshot()).settings,shot);if(typeof current==='string'&&current.trim())data=patchOf([[shot,current+'\n'+read(data as OperatorSettings,shot)]]);}
+   const result=await apply(run,data,'settings');
    for(const item of list)run.written.set(item,structuredClone(read(result.state.settings,item)));
   });},
   /** Returns human-readable conflicts/failures; never overwrites an item changed after the run wrote it. */
@@ -79,7 +84,10 @@ export function createOperatorScenarioSettings(options:{state:StatePort;checkPer
    if(!active)return [] as string[];const run=active;active=undefined;const errors:string[]=[];
    if(run.written.size){
     const current=(await options.state.readSettingsSnapshot()).settings,restore:[string,unknown][]=[];
-    for(const [item,written]of run.written){const now=read(current,item),original=read(run.baseline,item);if(!same(now,written))errors.push(`${item} changed after the scenario set it; not restored`);else if(!same(now,original))restore.push([item,original===undefined&&/^scenes\.[abc]\.(presence|tone)$/.test(item)?null:original]);}
+    for(const [item,written]of run.written){const now=read(current,item),original=read(run.baseline,item);
+     // A one shot the next generation already used is empty now: nothing to restore, not a conflict.
+     if(/^scenes\.[abc]\.oneShot$/.test(item)&&now==='')continue;
+     if(!same(now,written))errors.push(`${item} changed after the scenario set it; not restored`);else if(!same(now,original))restore.push([item,original===undefined&&/^scenes\.[abc]\.(presence|tone)$/.test(item)?null:original]);}
     if(restore.length){
      try{await apply(run,patchOf(restore),'restore');}
      catch{for(const entry of restore){try{await apply(run,patchOf([entry]),'restore');}catch(error){errors.push(`${entry[0]} not restored: ${(error as Error).message}`);}}}

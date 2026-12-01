@@ -60,7 +60,7 @@ test('local image planning disables thinking so the output budget reaches scenar
     scenarioCount: 3, maxAttempts: 3,
   });
 
-  assert.equal(requestedBodies.length, 3, 'one planning call (no retries), one short arm check (only the scene that names hands) and one translation call');
+  assert.equal(requestedBodies.length, 4, 'one planning call (no retries), one short arm check (only the scene that names hands), one translation call and one caption-setting call');
   assert.ok(requestedBodies.slice(1).every((b) => b.images === undefined), 'every other call is text-only');
   assert.equal(requestedBodies[0].think, false);
   assert.equal(requestedBodies[0].options.num_predict, 2048);
@@ -191,11 +191,186 @@ test('caption clean-up: glossary leftovers are fixed mechanically', async () => 
 
 test('caption clean-up: a dangling clause at the end is dropped', async () => {
   const {fixJapaneseCaption}=await import('./vlmClient');
-  assert.equal(fixJapaneseCaption('30秒前、その人の手はケーブルを握っているが、姿勢はややリラックスしており、頭は。'),'30秒前、その人の手はケーブルを握っているが、姿勢はややリラックスしており。');
+  assert.equal(fixJapaneseCaption('30秒前、その人の手はケーブルを握っているが、姿勢はややリラックスしており、頭は。'),'30秒前、人物の手はケーブルを握っているが、姿勢はややリラックスしており。'); // その人 -> 人物 (2026-11-06)
   assert.equal(fixJapaneseCaption('30秒後、両腕を前に伸ばす。'),'30秒後、両腕を前に伸ばす。');
 });
 
 test('caption clean-up: Chinese connectors are replaced', async () => {
   const {fixJapaneseCaption}=await import('./vlmClient');
   assert.equal(fixJapaneseCaption('箱を取る的同时、両手で持つ。'),'箱を取ると同時に、両手で持つ。');
+});
+
+test('caption setting: the phrase goes after the time span and only once', async () => {
+  const {insertCaptionSetting}=await import('./vlmClient');
+  assert.equal(insertCaptionSetting('30秒後、人物は机の上のノートパソコンを開く。','カーテンの吊るされた閑散としたワークスペース'),'30秒後、カーテンの吊るされた閑散としたワークスペースで、人物は机の上のノートパソコンを開く。');
+  assert.equal(insertCaptionSetting('2分30秒前、人物はカップを置いた。','薄暗い部屋'),'2分30秒前、薄暗い部屋で、人物はカップを置いた。');
+  assert.equal(insertCaptionSetting('机の上のカップが動く。','薄暗い部屋'),'机の上のカップが動く。', 'no leading time span: unchanged');
+  assert.equal(insertCaptionSetting('30秒後、人物は立つ。',null),'30秒後、人物は立つ。', 'no setting: unchanged');
+  assert.equal(insertCaptionSetting('30秒後、薄暗い部屋で人物は立つ。','薄暗い部屋'),'30秒後、薄暗い部屋で人物は立つ。', 'place already named: unchanged');
+});
+
+test('caption setting: composed only from the closed lists, and facts beat the model', async () => {
+  const {composeCaptionSetting}=await import('./vlmClient');
+  assert.equal(composeCaptionSetting({place:'ワークスペース',fixture:'カーテンの吊るされた',crowd:'閑散とした',light:'',look:''},0),'カーテンの吊るされた閑散としたワークスペース');
+  assert.equal(composeCaptionSetting({place:'部屋',fixture:'箱の積まれた',crowd:'閑散とした',light:'薄暗い',look:'雑然とした'},0),'箱の積まれた閑散とした薄暗い部屋', 'light wins over look; at most two atmosphere words');
+  assert.equal(composeCaptionSetting({place:'オフィス',crowd:'',light:'',look:'無機質な'},0),'閑散とした無機質なオフィス', 'nobody there: the quiet crowd word comes from the head count');
+  assert.equal(composeCaptionSetting({place:'謎の場所',fixture:'空飛ぶ',crowd:'静まり返った'},0),'静まり返った部屋', 'unknown place/fixture are dropped, place defaults to 部屋');
+  assert.equal(composeCaptionSetting({place:'ロフト',crowd:'にぎやかな'},0),'閑散としたロフト', 'nobody there: a lively word is replaced by a quiet one');
+  assert.equal(composeCaptionSetting({place:'オフィス',fixture:'机の並ぶ',crowd:'にぎやかな',light:'明るい'},1),'机の並ぶ明るいオフィス', '1-3 people: no lively word');
+  assert.equal(composeCaptionSetting({place:'オフィス',crowd:'人気のない',light:'薄暗い'},2),'薄暗いオフィス', '1-3 people: never 人気のない');
+  assert.equal(composeCaptionSetting({place:'ロフト',crowd:'閑散とした',light:'明るい'},5),'明るいロフト', '4+ people: quiet words are dropped');
+  assert.equal(composeCaptionSetting({place:'ロフト'},3),null, 'no atmosphere word: no setting');
+  assert.equal(composeCaptionSetting({place:'ロフト',crowd:'静かで穏やかな空気'},1),null, 'a word outside the list is ignored');
+  assert.equal(composeCaptionSetting(undefined,0),null, 'nothing usable from the model: no setting');
+  assert.equal(composeCaptionSetting('x',undefined),null);
+});
+
+test('caption setting: an empty-room clause that repeats the setting is dropped; Chinese semicolons become sentence ends', async () => {
+  const {insertCaptionSetting,fixJapaneseCaption}=await import('./vlmClient');
+  assert.equal(insertCaptionSetting('30秒後、部屋は空で、中にあるものが動いていない。光はわずかに変わるだけ。','閑散とした明るい部屋'),'30秒後、閑散とした明るい部屋で、中にあるものが動いていない。光はわずかに変わるだけ。');
+  assert.equal(insertCaptionSetting('30秒後、部屋は空である。','閑散とした部屋'),'30秒後、閑散とした部屋で、部屋は空である。', 'nothing left after the strip: keep the sentence');
+  assert.equal(fixJapaneseCaption('部屋は空で、何も動かない；光だけが変わる。'),'部屋は空で、何も動かない。光だけが変わる。');
+});
+
+test('caption setting: the fixture comes from the scene text by keyword, in priority order', async () => {
+  const {fixtureFromScene}=await import('./vlmClient');
+  assert.equal(fixtureFromScene('An office with exposed ceiling pipes, glass partitions, grey curtains hanging and several monitors.'),'カーテンの吊るされた');
+  assert.equal(fixtureFromScene('A loft with exposed pipes and glass partitions.'),'配管のむき出しの');
+  assert.equal(fixtureFromScene('Several monitors and desks in an open office.'),'モニターの並ぶ');
+  assert.equal(fixtureFromScene('A person sits at a desk.'),'机の並ぶ');
+  assert.equal(fixtureFromScene('A bare room.'),'', 'no keyword: no fixture');
+  assert.equal(fixtureFromScene(undefined as unknown as string),'');
+});
+
+// QA 2026-11-06 round 4 (archives generations/2026-11-06/): no-op plans, invented back view, caption register, forced Tone fallback.
+import { frontFacingEvidence, withoutBackView, insertCaptionSetting as ics, composeCaptionSetting as ccs, fixJapaneseCaption as fjc } from './vlmClient';
+import { actionFamily as qaFamily, familyRepeats as qaRepeats, forceToneWording as qaForce, plainCaption, resetSceneActionHistory as qaReset } from './toneEnforce';
+
+const qaMock = (t: any, scene: string, plans: string[]) => t.mock.method(globalThis, 'fetch', async (_u: unknown, init?: RequestInit) => {
+  const body = JSON.parse(String(init?.body));
+  if (body.images) return Response.json({ response: JSON.stringify({ clock_visible: false, scene_description: scene, scenarios: plans.map((p, i) => ({ prediction_prompt: p, scenario_description: '30 seconds later, x.', label: `T${i + 1}` })) }) });
+  return Response.json({ response: '{}' });
+});
+
+test('15-38-50 B: "No change needed ..." is a no-op and never survives as an action', async (t) => {
+  const noop = 'No change needed. the scene remains identical with all objects. room layout';
+  assert.equal(qaFamily(noop), 'static');
+  assert.equal(qaFamily('The man makes a small, calm adjustment to his chair, subtly shifting his weight and posture without moving his head or hands.'), 'static');
+  assert.deepEqual(qaRepeats(['The person types.', noop, 'The person drinks.'], 'qa-1'), [{ index: 1, family: 'static', why: 'no_op' }]);
+  qaReset();
+  qaMock(t, 'A man in a black shirt sits at a desk with a keyboard and monitors.', ['The person leans the upper body forward over the desk.', noop, 'The person rubs the back of the neck with one hand, the other arm resting on the desk.']);
+  const people: any[] = [{ position: 'center front', pose: 'seated in a chair', clothes: 'black shirt', facing: 'toward', holding: '' }];
+  const out = await planScenariosLocal({ imageDataUrl: 'data:image/jpeg;base64,cWEtMQ==', prompt: 'p', scenarioCount: 3, maxAttempts: 1, people, detector: { person: true, count: 1, elapsedMs: 1 }, sceneDistances: [30, 30, -30] });
+  assert.doesNotMatch(out[1].prediction_prompt, /no change|identical|unchanged/i);
+  assert.match(out[1].prediction_prompt, /^The person /);
+  qaReset();
+});
+
+test('15-37-50: describe said "away" but the scene shows the front -> no invented back view', async (t) => {
+  const scene = 'A bald man in a white t-shirt sits at a desk, looking down with glasses hanging from his shirt collar.';
+  assert.equal(frontFacingEvidence(scene), true);
+  assert.equal(frontFacingEvidence('A man sits at a desk with his back to the camera.'), false);
+  assert.equal(withoutBackView('The person rubs the back of the neck with one hand, the other arm resting on the desk, with their back to the camera.'), 'The person rubs the back of the neck with one hand, the other arm resting on the desk.');
+  qaReset();
+  qaMock(t, scene, ['The person rubs the back of the neck with one hand, the other arm resting on the desk, with their back to the camera.', 'The person types on the keyboard.', 'The person leans back in the chair and lets both arms hang down at the sides, with their back to the camera.']);
+  const people: any[] = [{ position: 'left front', pose: 'seated in a chair', clothes: 'white t-shirt', facing: 'away', holding: '', worn: 'glasses' }];
+  const trace: any = {};
+  const out = await planScenariosLocal({ imageDataUrl: 'data:image/jpeg;base64,cWEtMg==', prompt: 'p', scenarioCount: 3, maxAttempts: 1, trace, people, detector: { person: true, count: 1, elapsedMs: 1 }, sceneDistances: [30, 30, -30] });
+  assert.equal(people[0].facing, 'toward');
+  assert.equal(trace.facingCorrected, true);
+  for (const s of out) assert.doesNotMatch(s.prediction_prompt, /back to the camera|from behind/i);
+  qaReset();
+});
+
+test('captions: plain form only, one leading time span, setting phrase without a second span', () => {
+  assert.equal(plainCaption('30秒後、男性は椅子に小さな落ち着いた調整を加え、頭や手を動かさず、体重と姿勢を微妙に移動させます。'), '30秒後、男性は椅子に小さな落ち着いた調整を加え、頭や手を動かさず、体重と姿勢を微妙に移動させる。');
+  assert.equal(plainCaption('30秒前、男性は顎を手のひらに支えながら座っていた。30秒前、彼は肩を大きく上げて直立して座っていた。'), '30秒前、男性は顎を手のひらに支えながら座っていた。彼は肩を大きく上げて直立して座っていた。');
+  assert.equal(plainCaption('30秒後、人物が書類を整理します。'), '30秒後、人物が書類を整理する。');
+  assert.equal(plainCaption('30秒後、人物が片手で首の後ろをさする。'), '30秒後、人物が片手で首の後ろをさする。');
+  assert.equal(ics('30秒前、男性は座っていた。30秒前、彼は直立していた。', '机の並ぶ閑散とした明るい作業場'), '30秒前、机の並ぶ閑散とした明るい作業場で、男性は座っていた。彼は直立していた。');
+  assert.equal(fjc('30秒後、男性はキーボードを打っています。'), '30秒後、男性はキーボードを打っている。');
+  assert.equal(ccs({ crowd: '閑散とした', light: '明るい', fixture: '机の並ぶ' }, 1), '机の並ぶ閑散とした明るい作業場');
+  assert.equal(ccs({ look: '使い込まれた', crowd: '閑散とした' }, 1), '閑散とした部屋');
+});
+
+test('15-42-51 A (Tone 1): the forced fallback REPLACES the whole action with one family, keeps the actor, names the family', () => {
+  const weak = 'The man leans back slightly in his chair, relaxing his posture while keeping his chin on his hand and gaze downward.';
+  const f = qaForce('too_weak', weak, '30秒後、男性は椅子に少し寄りかかる。', { tone: 1, seconds: 30, index: 0, objectsText: 'chair desk' });
+  assert.match(f.prediction_prompt, /^The man /);
+  assert.doesNotMatch(f.prediction_prompt, /chin|gaze|clearly|posture unchanged/);
+  assert.ok(f.family && f.familyJa, 'family recorded for the scene note');
+  assert.notEqual(f.family, 'lean-back'); // the replaced plan's own family is avoided
+  assert.match(f.scenario_description, /^30秒後、人物が/);
+});
+
+test('captions (QA 2026-11-06): 男子/女子 -> 男性/女性, その人 -> 人物, a verb without its object is detected', async () => {
+  const { fixJapaneseCaption: fix, captionMissingObject } = await import('./vlmClient');
+  assert.equal(fix('30秒後、男子は椅子にもたれる。'), '30秒後、男性は椅子にもたれる。');
+  assert.equal(fix('30秒後、その人の右手がキーボードから離れる。'), '30秒後、人物の右手がキーボードから離れる。');
+  assert.equal(captionMissingObject('30秒後、人物が机の上に置く。'), true);
+  assert.equal(captionMissingObject('30秒後、人物がボトルを机の上に置く。'), false);
+  assert.equal(captionMissingObject('30秒後、人物が片手で首の後ろをさする。'), false);
+});
+
+test('15-46-24 A: an action the person is ALREADY doing in NOW is rejected and replaced', async (t) => {
+  const { resetSceneActionHistory: reset } = await import('./toneEnforce');
+  reset();
+  t.mock.method(globalThis, 'fetch', async (_u: unknown, init?: RequestInit) => {
+    const body = JSON.parse(String(init?.body));
+    if (body.images) return Response.json({ response: JSON.stringify({ clock_visible: false, scene_description: 'A woman in a blue shirt sits at a desk scratching her head.', scenarios: [
+      { prediction_prompt: 'The woman scratches the back of the head with one hand.', scenario_description: '30 seconds later, x.', label: 'A' },
+      { prediction_prompt: 'The woman types on the keyboard.', scenario_description: '30 seconds later, x.', label: 'B' },
+      { prediction_prompt: 'The woman drinks from the bottle.', scenario_description: '30 seconds before, x.', label: 'C' }] }) });
+    return Response.json({ response: '{}' });
+  });
+  // describe gave only "seated in a chair" (as live); the planner's scene says she is scratching her head.
+  const people: any[] = [{ position: 'center', pose: 'seated in a chair', clothes: 'blue shirt', facing: 'toward', holding: '' }];
+  const out = await planScenariosLocal({ imageDataUrl: 'data:image/jpeg;base64,cWEtNA==', prompt: 'p', scenarioCount: 3, maxAttempts: 1, people, detector: { person: true, count: 1, elapsedMs: 1 }, sceneDistances: [30, 30, -30] });
+  assert.doesNotMatch(out[0].prediction_prompt, /scratch/i);
+  reset();
+});
+
+test('captions: odd -garu / -geni forms (「かゆがり」) are detected for re-translation', async () => {
+  const { captionOddForm } = await import('./vlmClient');
+  assert.equal(captionOddForm('30秒後、人物は頭をかゆがり、机に手を置く。'), true);
+  assert.equal(captionOddForm('30秒後、人物は片手で頭をかく。'), false);
+});
+
+test('15-50-06 B caption: 「目をかゆがり」 -> 「目をこすり」', async () => {
+  const { fixJapaneseCaption: fix } = await import('./vlmClient');
+  assert.equal(fix('30秒後、人物は目をかゆがり、あくびをする。'), '30秒後、人物は目をこすり、あくびをする。');
+});
+
+test('16:01:33 A: back-facing NOW + operator direction "face the camera with a phone" -> the direction is the action (no family / back-view replacement)', async (t) => {
+  const { resetSceneActionHistory: reset } = await import('./toneEnforce');
+  reset();
+  t.mock.method(globalThis, 'fetch', async (_u: unknown, init?: RequestInit) => {
+    const body = JSON.parse(String(init?.body));
+    if (body.images) return Response.json({ response: JSON.stringify({ clock_visible: false, scene_description: 'A person in a blue shirt sits at a desk with their back to the camera, a phone on the desk.', scenarios: [
+      { prediction_prompt: 'The person leans back in the chair and lets both arms hang down at the sides, with their back to the camera.', scenario_description: '30 seconds later, x.', label: 'A' },
+      { prediction_prompt: 'The person types on the keyboard, with their back to the camera.', scenario_description: '30 seconds later, x.', label: 'B' },
+      { prediction_prompt: 'The person stretches both arms out to the sides, with their back to the camera.', scenario_description: '30 seconds before, x.', label: 'C' }] }) });
+    if (String(body.prompt).startsWith('Translate the COMPLETE')) return Response.json({ response: JSON.stringify({ action: 'turns toward the camera and takes a photo with the smartphone' }) });
+    return Response.json({ response: '{}' });
+  });
+  const people: any[] = [{ position: 'center', pose: 'seated in a chair', clothes: 'blue shirt', facing: 'away', holding: '' }];
+  const trace: any = {};
+  const out = await planScenariosLocal({ imageDataUrl: 'data:image/jpeg;base64,cWEtNQ==', prompt: 'p', scenarioCount: 3, maxAttempts: 1, trace, people,
+    detector: { person: true, count: 1, elapsedMs: 1 }, sceneDistances: [30, 30, -30], sceneExtras: { gen_a: '青い服を着た人がこちらをスマホで撮影している' } });
+  assert.equal(trace.guard.extras.gen_a.source, 'server');            // server.ts directionAt(0) -> no Tone / back-view replacement
+  assert.match(out[0].prediction_prompt, /camera/i);
+  assert.match(out[0].prediction_prompt, /smartphone|phone/i);
+  assert.doesNotMatch(out[0].prediction_prompt, /leans back|arms hang down/);
+  assert.equal(out[0].scenario_description.includes('スマホ') || out[0].scenario_description.includes('撮影'), true);
+  reset();
+});
+
+test('QA r5: 16-01-33 front evidence ("looking downward", no back words); 16-02-53 B no-op; 16-04-00 C caption with colon / circular 前の位置', async () => {
+  const { frontFacingEvidence: ffe } = await import('./vlmClient');
+  const { actionFamily: fam, badJapaneseCaption: bad } = await import('./toneEnforce');
+  assert.equal(ffe('A person with short dark hair and a blue shirt sits at a desk, looking downward, in an office with multiple monitors and cluttered surfaces.'), true);
+  assert.equal(ffe('A person sits at a desk with their back to the camera, looking down at the keyboard.'), false);
+  assert.equal(fam("The person's posture remains still, eyes blink, left hand relaxes."), 'static');
+  assert.notEqual(fam('The right hand types while the left hand remains still on the desk.'), 'static');
+  assert.equal(bad('30秒前、キーボードは机の端に近づいていた：その前の位置、写真に示された位置に押し出された前の位置。'), true);
 });

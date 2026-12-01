@@ -18,6 +18,8 @@ TD_CONTROL_BRIDGE_TOKEN_FILE=<absolute private token file outside public/Git dir
 TD_CONTROL_ALLOWED_HOSTS=localhost:3000,127.0.0.1:3000,<DESKTOP_TAILSCALE_IP>:3000
 ```
 
+LAN-only use (no Tailscale between the PCs): add `TD_CONTROL_ALLOW_LAN=1` and put the server's LAN address in the allowed hosts, e.g. `TD_CONTROL_ALLOWED_HOSTS=localhost:3000,127.0.0.1:3000,192.168.1.10:3000`. This accepts private IPv4 peers (10/8, 172.16/12, 192.168/16) on `/control`, `/api/td-control`, `/api/browser-outputs`, `/api/scene-person-references` and `/submit`. Off by default; use a closed network, because anyone on the LAN can then operate the control page. Implementation: `server/network/lanPeer.mjs`.
+
 Unpack the code ZIP to a non-public directory. Mount the exported `installTdBrowserControl(app)` from `node-proxy.mjs` before broad SPA fallback handlers; it serves only the explicit public files. Do not expose its directory with express.static because it contains private runtime files on the laptop. A desktop copy contains code only, but keeping a whitelist avoids future accidental exposure.
 
 ```js
@@ -69,6 +71,8 @@ Each output selects NOW/A/B/C, an actual recorded offset, generated history, or 
 Catalog loading and concurrent requests share a short cache; timeline selection uses a shared index. Pool thumbnails are on-demand JPEGs up to 320×180 with disk/inflight caching and at most two CPU conversions at once. Metadata reads do not run inference. Current past recordings are saved still-frame sequences; this feature does not create or claim a recorded video stream.
 
 Live recording metadata uses acquisition time with an explicit timezone and `sourceScope: camera:<stable-id>`. Generation requests bind that camera scope only for confirmed non-test live inputs. Legacy record-only frames with unknown input/time remain available for fixed mapping and do not silently enter automatic camera history.
+
+Each browser output also has `noise` `{enabled,strength}` (strength 1-100; 50 = exactly noise_window.py; off by default; Mapping → Noise / Level). `noise.mjs` is a faithful port of `noise_window.py`: a canvas inside `#frames` shows the picture itself with the noise computed per pixel as in Python (gaussian grain sd 14, lines blended with `reg*(1-a)+v*a`, smear lines that take the picture's own colour, shifted bands, flicker in bursts) and the same calm 50% / burst 35% / freeze 15% rhythm with the same frame counts and delays (`noise.test.mjs` pins these numbers). Only deviations: the picture keeps its colours (grain is the same grey value on every channel), and Level scales grain and line count. It pauses during a Crossfade (two pictures show then); black fades and HIDE act on it because it lives inside `#frames`; `noise.mjs` is on the public gate asset list. Scenarios do not set it yet; a scenario keeps the value saved in Mapping.
 
 ## Verification
 

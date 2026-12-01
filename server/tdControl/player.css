@@ -5,12 +5,15 @@ html,body,#screen { margin:0; width:100%; height:100%; overflow:hidden; backgrou
 #visual,#frames { position:absolute; inset:0; width:100%; height:100%; opacity:1; }
 .frame-layer { position:absolute; inset:0; width:100%; height:100%; object-fit:contain; display:block; background:#000; opacity:0; }
 [hidden] { display:none!important; }
+#noise { position:absolute; z-index:3; image-rendering:pixelated; pointer-events:none; }
 #waiting { position:absolute; inset:0; display:grid; place-items:center; color:#aaa; font-size:clamp(16px,2vw,28px); }
-#caption { text-align:left; position:absolute; bottom:0; left:0; right:0; padding:12px 18px; background:rgba(0,0,0,.84); color:white; font-size:clamp(14px,1.5vw,28px); line-height:1.4; }
-#first-line,#second-line { white-space:normal; overflow-wrap:anywhere; }
+/* Film-style subtitles: white text with a black outline over a soft bottom scrim (no solid bar). */
+#caption { text-align:left; position:absolute; bottom:0; left:0; right:0; padding:40px 18px 14px; background:linear-gradient(to top,rgba(0,0,0,.62),rgba(0,0,0,.3) 55%,rgba(0,0,0,0)); color:#fff; font-size:clamp(15px,1.6vw,30px); line-height:1.45; -webkit-text-stroke:5px #000; paint-order:stroke fill; text-shadow:0 1px 6px rgba(0,0,0,.95),0 0 14px rgba(0,0,0,.7); }
+/* Subtitle text only (the badge keeps the UI font): film-subtitle style Gothic. */
+#first-line,#second-line { font-family:"Yu Gothic Medium","Yu Gothic","YuGothic","Hiragino Sans","Noto Sans JP",sans-serif; font-weight:500; white-space:normal; overflow-wrap:anywhere; }
 .last-line { display:flex; align-items:end; gap:16px; min-height:1.4em; }
 #second-line { flex:1; min-width:0; }
-#badge { flex:none; max-width:75%; padding:3px 10px; background:var(--accent); color:white; border-radius:3px; font-size:.8em; font-weight:600; white-space:nowrap; }
+#badge { text-shadow:none; -webkit-text-stroke:0; flex:none; max-width:75%; padding:3px 10px; background:var(--accent); color:white; border-radius:3px; font-size:.8em; font-weight:600; white-space:nowrap; }
 body[data-kind="actual"] #badge { background:#286078; }
 body[data-kind="unknown"] #badge { background:#69501c; }
 /* Scene colours match MAIN: A orange, B pink, C blue, NOW light grey. Dark text keeps the label readable. */
@@ -21,7 +24,7 @@ body[data-scene="now"]:not([data-kind="unknown"]) #badge { background:#d7dfe0; c
 #connection { position:absolute; right:12px; top:12px; padding:6px 10px; border-radius:3px; color:white; background:rgba(85,31,20,.92); font-size:clamp(12px,1vw,18px); }
 #fullscreen { position:fixed; left:12px; top:12px; z-index:2; border:1px solid #8888; border-radius:4px; background:#111c; color:#ddd; padding:8px 12px; cursor:pointer; transition:opacity .2s; }
 body.idle #fullscreen { opacity:0; pointer-events:none; }
-@media (max-width:650px) { #caption { padding:8px 10px; } .last-line{gap:7px} #badge{font-size:.7em;padding:3px 6px} }
+@media (max-width:650px) { #caption { padding:28px 10px 8px; } .last-line{gap:7px} #badge{font-size:.7em;padding:3px 6px} }
 
 #connection { max-width:calc(100% - 24px); white-space:pre-line; overflow-wrap:anywhere; }
 #visual { z-index:0; }
@@ -32,3 +35,13 @@ body.idle #fullscreen { opacity:0; pointer-events:none; }
 /* Double-click toggles all overlays; the image and its fades are untouched. */
 body.info-hidden #caption,body.info-hidden #connection,body.info-hidden #fullscreen,body.info-hidden #waiting { display:none!important; }
 body { touch-action:manipulation; }
+/* 2026-11-12 "Outputs 1–4 (2×2)": screen-1..4 embedded in a 2×2 grid; inside it, an embedded screen shows no Full screen button. */
+/* Absolute halves, not a CSS grid: iPad Safari (2026-11-13) sized each iframe as tall as the whole screen inside a 1fr grid row,
+   so every quarter showed only the top of its picture. Each frame is a fixed half-width x half-height box. */
+#quad { position:absolute; inset:0; z-index:2; background:#000; overflow:hidden; }
+#quad iframe { position:absolute; width:50%; height:50%; border:0; display:block; background:#000; overflow:hidden; }
+#quad iframe:nth-child(1) { left:0; top:0; }
+#quad iframe:nth-child(2) { left:50%; top:0; }
+#quad iframe:nth-child(3) { left:0; top:50%; }
+#quad iframe:nth-child(4) { left:50%; top:50%; }
+body.embedded #fullscreen { display:none!important; }

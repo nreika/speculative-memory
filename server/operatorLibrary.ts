@@ -26,15 +26,21 @@ export function createOperatorLibrary(root:string,python:string,readOutputIds?:(
  async function upload(payload:any,extraFiles:Record<string,string>={}){
   cached=undefined;
   const safe=(name:unknown,ext:string)=>typeof name==='string'&&/^[A-Za-z0-9][A-Za-z0-9_. -]{0,120}$/.test(name)&&name.toLowerCase().endsWith(ext)&&!name.includes('..');
+  // Image files may be named in any script (e.g. 田中.jpg; ref_image rows name them as-is). Still no path, control or reserved characters.
+  const safeImage=(name:unknown,ext:string)=>typeof name==='string'&&name===name.normalize('NFC')&&/^[\p{L}\p{N}][\p{L}\p{N}\p{M}_. ()-]{0,120}$/u.test(name)&&name.toLowerCase().endsWith(ext)&&!name.includes('..');
   if(!payload||!safe(payload.csv?.name,'.csv')||typeof payload.csv.text!=='string'||Buffer.byteLength(payload.csv.text)>2*1024*1024||!Array.isArray(payload.assets)||payload.assets.length>64)throw Error('Invalid scenario upload');
   const id=randomUUID(),imports=path.join(root,'browser-imports'),folder=path.join(imports,'.'+id),final=path.join(imports,id);
   await fs.mkdir(folder,{recursive:true});let total=0;const names=new Set<string>();
   try{
    await fs.writeFile(path.join(folder,payload.csv.name),payload.csv.text,{encoding:'utf8',flag:'wx'});
    for(const asset of payload.assets){
-    if(!safe(asset?.name,'.png')||names.has(asset.name.toLowerCase())||typeof asset.base64!=='string'||asset.base64.length>12*1024*1024||!/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(asset.base64))throw Error('Invalid scenario PNG upload');
+    // PNG for image rows and ref_image; JPEG only for ref_image (image rows still require .png, checked by the CSV checker).
+    if(asset&&typeof asset.name==='string')asset.name=asset.name.normalize('NFC');// macOS hands over decomposed (NFD) names; the CSV text is NFC
+    const png=safeImage(asset?.name,'.png'),jpeg=safeImage(asset?.name,'.jpg')||safeImage(asset?.name,'.jpeg');
+    if(!png&&!jpeg||names.has(asset.name.toLowerCase())||typeof asset.base64!=='string'||asset.base64.length>12*1024*1024||!/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(asset.base64))throw Error('Invalid scenario image upload (PNG or JPEG)');
     names.add(asset.name.toLowerCase());const raw=Buffer.from(asset.base64,'base64');
-    if(raw.length>8*1024*1024||(total+=raw.length)>24*1024*1024||!raw.subarray(0,8).equals(Buffer.from([137,80,78,71,13,10,26,10])))throw Error('Scenario PNG size or format invalid');
+    const magic=png?raw.subarray(0,8).equals(Buffer.from([137,80,78,71,13,10,26,10])):raw.length>3&&raw[0]===0xff&&raw[1]===0xd8&&raw[2]===0xff;
+    if(raw.length>8*1024*1024||(total+=raw.length)>24*1024*1024||!magic)throw Error('Scenario image size or format invalid');
     await fs.writeFile(path.join(folder,asset.name),raw,{flag:'wx'});
    }
    // Validate paths and exact image protocol before making the import selectable.

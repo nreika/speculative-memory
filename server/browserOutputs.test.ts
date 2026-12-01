@@ -157,7 +157,7 @@ test('catalog front contract exposes id, label and scene with current content fi
 test('snapshot view flags match player contract while unavailable images remain hidden without changing the desired setting',async()=>{
  const f=await fixture([output('screen-5',{labels:false,subtitles:false,fade:true}),output('screen-6',{source:'b',labels:true,subtitles:false,fade:false})]);try{
   const store=new BrowserOutputsStore(f.options),ready=await store.snapshot('screen-5'),missing=await store.snapshot('screen-6');
-  assert.deepEqual(ready?.view,{visible:true,labels:false,subtitles:false,fade:true,fadeMode:'original',fadeDurationMs:800,blackHoldMs:120,fadeOnImageChange:false,faceBlur:{enabled:false,strengthPx:12}});assert.deepEqual(missing?.view,{visible:false,labels:true,subtitles:false,fade:false,fadeMode:'none',fadeDurationMs:800,blackHoldMs:120,fadeOnImageChange:false,faceBlur:{enabled:false,strengthPx:12}});assert.equal(missing?.output.visible,true);assert.equal(missing?.outputStatus.state,'not-ready');
+  assert.deepEqual(ready?.view,{visible:true,labels:false,subtitles:false,fade:true,fadeMode:'original',fadeDurationMs:800,blackHoldMs:120,fadeOnImageChange:false,faceBlur:{enabled:false,strengthPx:12},noise:{enabled:false,strength:50}});assert.deepEqual(missing?.view,{visible:false,labels:true,subtitles:false,fade:false,fadeMode:'none',fadeDurationMs:800,blackHoldMs:120,fadeOnImageChange:false,faceBlur:{enabled:false,strengthPx:12},noise:{enabled:false,strength:50}});assert.equal(missing?.output.visible,true);assert.equal(missing?.outputStatus.state,'not-ready');
  }finally{await f.cleanup();}
 });
 test('a late configuration read cannot roll the in-memory state back after an atomic save',async t=>{
@@ -182,7 +182,7 @@ test('TD aliases follow current layout and scope while direct mappings remain in
  const pool=catalog([a,b,now]);pool.current={a:'a',b:'b',now:'now'};pool.tdRouting={slots:{'td-1':'b','td-2':'now'},view:{visible:true,labels:false,subtitles:true,fade:true}};
  const f=await fixture([output('screen-1',{source:'td-1',fade:true}),output('screen-2',{source:'td-2'}),output('screen-5')],pool);try{
   const store=new BrowserOutputsStore(f.options),alias=await store.snapshot('screen-1');
-  assert.equal(alias?.content?.id,'b');assert.equal(alias?.clock.scope,'run-b');assert.equal(alias?.content?.targetAtMs,2000);assert.equal(alias?.output.source,'td-1');assert.deepEqual(alias?.view,{visible:true,labels:false,subtitles:true,fade:true,fadeMode:'original',fadeDurationMs:800,blackHoldMs:120,fadeOnImageChange:false,faceBlur:{enabled:false,strengthPx:12}});
+  assert.equal(alias?.content?.id,'b');assert.equal(alias?.clock.scope,'run-b');assert.equal(alias?.content?.targetAtMs,2000);assert.equal(alias?.output.source,'td-1');assert.deepEqual(alias?.view,{visible:true,labels:false,subtitles:true,fade:true,fadeMode:'original',fadeDurationMs:800,blackHoldMs:120,fadeOnImageChange:false,faceBlur:{enabled:false,strengthPx:12},noise:{enabled:false,strength:50}});
   assert.equal((await store.snapshot('screen-2'))?.content?.id,'now');assert.equal((await store.snapshot('screen-5'))?.content?.id,'a');assert.equal((await store.snapshot('screen-5'))?.view.labels,true);
   pool.tdRouting.slots['td-1']='a';f.setTime(4101);assert.equal((await store.snapshot('screen-1'))?.content?.id,'a');
  }finally{await f.cleanup();}
@@ -199,7 +199,7 @@ test('TD aliases require zero delay and never substitute a default for missing r
 test('TD view is intersected with per-output flags only for aliases and invalid routing fails closed',async()=>{
  const pool=catalog();pool.tdRouting={slots:{'td-1':'a'},view:{visible:false,labels:true,subtitles:false,fade:true}};
  const f=await fixture([output('screen-1',{source:'td-1',labels:false,fade:false}),output('screen-5')],pool);try{
-  const store=new BrowserOutputsStore(f.options),hidden=await store.snapshot('screen-1');assert.equal(hidden?.content,null);assert.deepEqual(hidden?.view,{visible:false,labels:false,subtitles:false,fade:false,fadeMode:'none',fadeDurationMs:800,blackHoldMs:120,fadeOnImageChange:false,faceBlur:{enabled:false,strengthPx:12}});assert.equal(hidden?.outputStatus.state,'hidden');
+  const store=new BrowserOutputsStore(f.options),hidden=await store.snapshot('screen-1');assert.equal(hidden?.content,null);assert.deepEqual(hidden?.view,{visible:false,labels:false,subtitles:false,fade:false,fadeMode:'none',fadeDurationMs:800,blackHoldMs:120,fadeOnImageChange:false,faceBlur:{enabled:false,strengthPx:12},noise:{enabled:false,strength:50}});assert.equal(hidden?.outputStatus.state,'hidden');
   assert.equal((await store.snapshot('screen-5'))?.content?.id,'a');assert.equal((await store.snapshot('screen-5'))?.view.visible,true);
   for(const bad of [{slots:{'td-1':'https://invalid'},view:pool.tdRouting.view},{slots:{'td-5':'a'},view:pool.tdRouting.view},{slots:{'td-1':'a'},view:{visible:true}}]){await assert.rejects(new BrowserOutputsStore({...f.options,loadCatalog:async()=>({...pool,tdRouting:bad as any})}).snapshot('screen-1'));}
  }finally{await f.cleanup();}
@@ -279,6 +279,17 @@ test('face blur defaults are independent from fade and strict integer bounds rej
  for(const strengthPx of [0,40])assert.deepEqual(validateBrowserOutputs([{...output(),faceBlur:{enabled:true,strengthPx}}])[0].faceBlur,{enabled:true,strengthPx});
  for(const faceBlur of [null,[],true,{enabled:'true'},{strengthPx:-1},{strengthPx:41},{strengthPx:1.5},{strengthPx:NaN},{strengthPx:Infinity},{url:'x'}])assert.throws(()=>validateBrowserOutputs([{...output(),faceBlur}]));
 });
+test('noise defaults to off at level 50, validates strictly, persists and reaches the screen view',async()=>{
+ assert.deepEqual(validateBrowserOutputs([output()])[0].noise,{enabled:false,strength:50});
+ for(const strength of [1,100])assert.deepEqual(validateBrowserOutputs([{...output(),noise:{enabled:true,strength}}])[0].noise,{enabled:true,strength});
+ for(const noise of [null,[],true,{enabled:'true'},{strength:0},{strength:101},{strength:1.5},{strength:NaN},{url:'x'}])assert.throws(()=>validateBrowserOutputs([{...output(),noise}]));
+ const f=await fixture();try{const store=new BrowserOutputsStore(f.options),initial=await store.configuration();
+  let c=await store.update({baseRevision:initial.revision,requestId:'noise-on',outputs:[{...output(),noise:{enabled:true,strength:70}}]});assert.deepEqual(c.outputs[0].noise,{enabled:true,strength:70});
+  c=await store.update({baseRevision:c.revision,requestId:'noise-partial',outputs:[{...output(),noise:{strength:30}}]});assert.deepEqual(c.outputs[0].noise,{enabled:true,strength:30});
+  c=await store.update({baseRevision:c.revision,requestId:'noise-omit',outputs:[output()]});assert.deepEqual(c.outputs[0].noise,{enabled:true,strength:30});
+  const reloaded=new BrowserOutputsStore(f.options);assert.deepEqual((await reloaded.snapshot('screen-5'))?.view.noise,{enabled:true,strength:30});
+ }finally{await f.cleanup();}
+});
 test('face blur persists, preserves omitted settings and merges partial per-output and direct-channel patches',async()=>{
  const f=await fixture();try{const store=new BrowserOutputsStore(f.options),initial=await store.configuration();assert.deepEqual(await store.channelFaceBlur('current-a'),{enabled:false,strengthPx:12});assert.equal(await store.channelFaceBlur('unknown'),undefined);
  let c=await store.update({baseRevision:initial.revision,requestId:'blur-on',outputs:[{...output(),faceBlur:{enabled:true,strengthPx:24}}],channelFaceBlurs:{'current-a':{enabled:true,strengthPx:30},'control-output-4':{strengthPx:0}}});
@@ -326,3 +337,14 @@ test('scenario preview uses transient source and metadata without changing confi
 test('manual save clears preview immediately, stale Preview cannot overwrite it',async()=>{const f=await fixture([output('screen-7')]);try{const store=new BrowserOutputsStore(f.options),base=await store.configuration();await store.setScenarioPreview('run',base.revision,[{...base.outputs[0],visible:false}]);const saved=await store.update({baseRevision:base.revision,requestId:'manual',outputs:[{...base.outputs[0],labels:false}]});assert.equal((await store.snapshot('screen-7'))?.scenarioOverride,undefined);await assert.rejects(store.setScenarioPreview('run',base.revision,base.outputs),/manually/);assert.equal((await store.configuration()).revision,saved.revision);}finally{await f.cleanup();}});
 
 test('preview run marker affects snapshot revision even if mapping source and image stay the same',async()=>{const f=await fixture([output('screen-7')]);try{const store=new BrowserOutputsStore(f.options),base=await store.configuration(),original=await store.snapshot('screen-7');await store.setScenarioPreview('run-one',base.revision,base.outputs);const first=await store.snapshot('screen-7');assert.equal(first?.content?.id,original?.content?.id);assert.notEqual(first?.revision,original?.revision);store.clearScenarioPreview('run-one');await store.setScenarioPreview('run-two',base.revision,base.outputs);const second=await store.snapshot('screen-7');assert.notEqual(first?.revision,second?.revision);store.clearScenarioPreview('run-two');assert.equal((await store.snapshot('screen-7'))?.revision,original?.revision);}finally{await f.cleanup();}});
+test('quad source (Outputs 1–4, 2×2): saved like any source, and its snapshot lists screen-1..4 with no image of its own',async()=>{
+ const f=await fixture([output('screen-5',{source:'quad'})]);try{
+  const store=new BrowserOutputsStore(f.options);
+  assert.equal(validateBrowserOutputs([output('screen-5',{source:'quad'})])[0].source,'quad');
+  const snap:any=await store.snapshot('screen-5');
+  assert.deepEqual(snap.quad,{screens:['screen-1','screen-2','screen-3','screen-4']});
+  assert.equal(snap.content,null);assert.equal(snap.outputStatus.state,'ready');assert.equal(snap.view.fadeMode,'none');
+  const hidden=new BrowserOutputsStore((await fixture([output('screen-5',{source:'quad',visible:false})])).options);
+  assert.equal(((await hidden.snapshot('screen-5')) as any).outputStatus.state,'hidden');
+ }finally{await f.cleanup();}
+});

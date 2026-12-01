@@ -12,7 +12,9 @@ $comfyLog = Join-Path $labRoot 'runtime\comfy8001-autostart.log'
 $nodeScript = Join-Path $repo 'scripts\start-server-autostart.ps1'
 $ps = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
 
-$comfyArgs = "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -Command `"& '$comfyLaunch' *>> '$comfyLog'`""
+# Via start-comfy8001.ps1: a `-Command "& ... *>> log"` wrapper dies on ComfyUI's first stderr line.
+$comfyStarter = Join-Path $repo 'scripts\start-comfy8001.ps1'
+$comfyArgs = "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$comfyStarter`""
 $nodeArgs = "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$nodeScript`""
 $defs = @(
   @{ Name = 'SpeculativeMemory ComfyUI 8001'; Args = $comfyArgs; Dir = $labRoot },

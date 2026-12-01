@@ -244,6 +244,8 @@ export async function predictScenarios(args: {
   sceneDistances?: number[];
   /** Scene-recognition backend for this request (default: from GENERATION_BACKEND). */
   vlmBackend?: StepBackend;
+  /** History-based intents of future scenes without an operator direction (historyIntent.ts). */
+  historyIntents?: import("./historyIntent").SceneIntents;
 }): Promise<ScenarioResult[]> {
   const count = clampScenarioCount(args.scenarioCount);
   const sceneParams = args.sceneParams ?? SERVER_SCENE_DEFAULTS;
@@ -266,6 +268,7 @@ export async function predictScenarios(args: {
     detector: args.detector,
     people: args.people,
     sceneDistances: args.sceneDistances,
+    historyIntents: args.historyIntents,
     llm,
     ...(llm ? { maxAttempts: Math.min(2, args.people && args.people.length > 0 ? 2 : 1) } : {}),
   });
@@ -355,6 +358,8 @@ export function composeEditInstruction(args: {
   pastContinuity?: PastContinuityVerdict;
   /** Owner (index into people) of each attached reference image2, image3...; null = a whole frame of the same people. */
   references?: Array<number | null>;
+  /** 2026-11-06: applied operator direction (editPrompt composeCoherentEdit operatorDirection). */
+  operatorDirection?: boolean;
 }): string {
   const clockEdit = !!args.clock && shouldEditClock(args.clock.visible, args.mode);
   const clockInstruction =
@@ -416,7 +421,7 @@ export function composeEditInstruction(args: {
   const keep = keepReferenceIndexes(people, references);
   return composeCoherentEdit({
     action: args.predictionPrompt, people, personCount: args.personCount, tone: args.tone, presence, spanSec,
-    pastContinuity: args.pastContinuity, references: keep.map((i) => references[i]), lead, anchor,
+    pastContinuity: args.pastContinuity, references: keep.map((i) => references[i]), lead, anchor, operatorDirection: args.operatorDirection,
     tail: (args.referencePerson ? " " + ip.referencePersonRule : "") + tail,
   });
 }
@@ -450,10 +455,16 @@ export interface ImageTrace {
   denoise?: number | null;
   /** Gemini path: whether the recent-person reference photo was attached ("attached" | "none"). */
   referenceImage?: string;
+  /** Issue 9 (2026-11-06): true when this call returned the NOW frame unedited (empty room, nothing changes). */
+  noEdit?: boolean;
+  /** 2026-11-06: framing realign record of the last candidate (server.ts realign; framingRealign.ts realignTrace + the original PNG name). */
+  framingRealign?: unknown;
 }
 
 export async function generateImage(args: {
   originalImageDataUrl: string;
+  /** 2026-11-06: the scene has an applied operator direction (server.ts directionAt): no back-view rewrite of its action. */
+  operatorDirection?: boolean;
   predictionPrompt: string;
   options?: PromptVariantOptions;
   faceImageDataUrl?: string;
@@ -506,6 +517,7 @@ export async function generateImage(args: {
   turboContext?:Pick<TurboCandidateParams,'sourceActors'|'protectedBoxes'|'sourceEvidenceComplete'|'expectedPeople'>;
 }): Promise<string> {
   const localImageEngine=args.localImageEngine??defaultLocalImageEngine();
+  if (args.trace) delete args.trace.noEdit;
   // 17:20: the recent person is drawn only from an attached photo of them. Without it the scene stays an empty room
   // (person rule: never invent a stranger); the no-change empty room then returns the NOW frame below.
   if (args.behindView && !args.faceImageDataUrl)
@@ -517,7 +529,7 @@ export async function generateImage(args: {
   // An empty room where nothing changes: the NOW frame is the exact answer; the edit model would only drift the framing.
   if (!args.referenceCast && !args.assetOnlyInstruction && !args.assetOnlyFrame && !args.behindView && args.referencePerson !== true &&
       (args.presence ?? SERVER_SCENE_DEFAULTS.presence) <= 0 && isEmptyRoomNoChange(args.predictionPrompt)) {
-    if (args.trace) Object.assign(args.trace, { editInstruction: "(no edit: empty room, nothing changes; the NOW frame is returned)", negativePrompt: null, seed: null, denoise: null, referenceImage: "none" });
+    if (args.trace) Object.assign(args.trace, { editInstruction: "(no edit: empty room, nothing changes; the NOW frame is returned)", negativePrompt: null, seed: null, denoise: null, referenceImage: "none", noEdit: true });
     return args.originalImageDataUrl;
   }
   const clockEdit = !!args.clock && shouldEditClock(args.clock.visible);
@@ -555,6 +567,7 @@ export async function generateImage(args: {
       obstructed: args.obstructed,
       obstructedBy: args.obstructedBy,
       pastContinuity: args.pastContinuity,
+      operatorDirection: args.operatorDirection,
     });
   // G-26: the reference-cast template gets the same EARLIER-moment lead for a past scene.
   if (args.referenceCast && isPastDistance(args.distanceSec)) editInstruction = temporalSentence(args.distanceSec!, args.pastContinuity) + "\n\n" + editInstruction;

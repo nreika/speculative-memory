@@ -106,13 +106,13 @@ test('public gate: login rate limit per IP (5 / 10 min) and global (50 / 10 min)
 test('public gate: remote capture token, role separation and frame upload',async()=>{
  const f=await fixture();
  try{
-  assert.equal((await f.req('/capture/')).status,401);
+  {const open=await f.req('/capture/');assert.equal(open.status,200,'2026-11-16: opens without the token');assert.match(String(open.headers.get('set-cookie')),/sm_cap=.*Max-Age=2592000/);}
   assert.equal((await f.req('/capture/?token=wrong-token-wrong-token')).status,404);
   const ok=await f.req('/capture/?token='+TOKEN);assert.equal(ok.status,303);assert.equal(ok.headers.get('location'),'/capture/');
   assert.ok(ok.headers.get('set-cookie')!.includes('Path=/capture'));const cap=f.cookieOf(ok);
   assert.equal((await f.req('/capture/',{headers:{cookie:cap}})).status,200);
   assert.equal((await f.req('/display/current-now',{headers:{cookie:cap}})).status,303,'capture role cannot view');
-  const view=f.cookieOf(await f.login());assert.equal((await f.req('/capture/',{headers:{cookie:view}})).status,401,'view role cannot capture');
+  const view=f.cookieOf(await f.login());assert.equal((await f.req('/capture/frame',{method:'POST',headers:{cookie:view,'x-capture-request':'1','content-type':'application/json'},body:'{}'})).status,401,'view role cannot send frames');
   const post=(body:unknown,headers:Record<string,string>={})=>f.req('/capture/frame',{method:'POST',headers:{cookie:cap,'Content-Type':'application/json','X-Capture-Request':'1',...headers},body:JSON.stringify(body)});
   assert.equal((await post({image:'x'},{'X-Capture-Request':'0'})).status,403);
   assert.equal((await post({image:'data:image/jpeg;base64,'+jpeg(640,480).toString('base64'),clientId:'phone-test-1'})).status,400,'must be 1280x720');
@@ -162,7 +162,7 @@ test('public gate: external scenario submit (/submit/ + POST /api/scenario-submi
   assert.equal((await f.req('/api/scenario-submit',{headers:{cookie}})).status,405);
   // The submit cookie opens nothing else: control, td-control APIs (incl. scenario-submission approve/delete) and capture stay closed.
   const n=f.seen.length;
-  for(const p of ['/api/td-control/state','/api/td-control/scenario-submission','/api/td-control/scenario-upload','/control/','/capture/','/api/scenario-submissions'])assert.notEqual((await f.req(p,{headers:{cookie}})).status,200,p);
+  for(const p of ['/api/td-control/state','/api/td-control/scenario-submission','/api/td-control/scenario-upload','/control/','/api/scenario-submissions'])assert.notEqual((await f.req(p,{headers:{cookie}})).status,200,p);
   for(const p of ['/api/td-control/action','/api/td-control/scenario-submission','/api/td-control/scenario-upload'])assert.equal((await f.req(p,{method:'POST',headers:{cookie,'X-Control-Request':'1','Content-Type':'application/json'},body:'{}'})).status,405,p);
   assert.equal(f.seen.length,n,'blocked requests never reach :3000');
  }finally{f.close();}
@@ -181,4 +181,13 @@ test('public gate: a fixed-sequence frame with face blur on is blurred exactly l
   const img=await f.req('/captures/sequences/demo/0001.png',{headers:{cookie}});
   assert.equal(img.status,200);assert.equal(await img.text(),'BLURRED');assert.equal(f.blurCalls(),1);
  }finally{f.close();}
+});
+
+test('phone-camera pass lasts 30 days; the viewing pass stays 12 hours (2026-11-16)',async()=>{
+ const {createCookieSigner,SESSION_MS,CAPTURE_SESSION_MS}=await import('./auth');
+ let t=1_800_000_000_000;const signer=createCookieSigner('x'.repeat(32),()=>t);
+ const cap=signer.issue('capture'),view=signer.issue('view');
+ t+=SESSION_MS+1000;assert.equal(signer.verify(view,'view'),false);assert.equal(signer.verify(cap,'capture'),true);
+ t+=CAPTURE_SESSION_MS;assert.equal(signer.verify(cap,'capture'),false);
+ assert.equal(CAPTURE_SESSION_MS,30*24*60*60*1000);
 });

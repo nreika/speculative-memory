@@ -1,7 +1,7 @@
 import {localImagePath} from './timeline.mjs';
 const API='/api/browser-outputs';
 const $=id=>document.getElementById(id);
-const sources={now:'Current source',a:'Latest A',b:'Latest B',c:'Latest C','actual-past':'Recorded past','generated-history':'Generated history',fixed:'Fixed image','fixed-sequence':'Fixed sequence'};
+const sources={now:'Current source',a:'Latest A',b:'Latest B',c:'Latest C','actual-past':'Recorded past','generated-history':'Generated history',fixed:'Fixed image','fixed-sequence':'Fixed sequence',quad:'Outputs 1–4 (2×2)'};
 const SEQUENCE_KEYS=['sequenceFolder','frameSec','startFrame','endFrame','loop','sequenceStartedAtMs'];
 const SEQUENCE_NAME=/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 // Folders under <data>/sequences (GET /api/browser-outputs/sequences): [{name,frameCount,thumbnailUrl}].
@@ -93,13 +93,23 @@ function faceBlurFields(target,label){
  strength.oninput=()=>{if(strength.value===''||!strength.checkValidity())return;target.strengthPx=Number(strength.value);edited(TYPING_SAVE_DELAY_MS);};
  fields.append(labeled('Face blur',enabled),labeled('Blur px',strength));return fields;
 }
+// Horizontal glitch noise over the image (browser outputs only). Level 50 = the original look.
+function noiseFields(target,label){
+ const fields=node('div',undefined,'face-blur-fields noise-fields');
+ const enabled=node('input');enabled.type='checkbox';enabled.checked=target.enabled===true;enabled.setAttribute('aria-label',label+' Noise');
+ enabled.onchange=()=>{target.enabled=enabled.checked;edited();};
+ const strength=node('input');strength.type='number';strength.min='1';strength.max='100';strength.step='1';strength.value=target.strength??50;strength.setAttribute('aria-label',label+' Noise level');
+ strength.title='1-100. 50 = default amount of grain and streaks.';
+ strength.oninput=()=>{if(strength.value===''||!strength.checkValidity())return;target.strength=Math.round(Number(strength.value));edited(TYPING_SAVE_DELAY_MS);};
+ fields.append(labeled('Noise',enabled),labeled('Level',strength));return fields;
+}
 function captionFields(target,label){
  const fields=node('div',undefined,'view-options channel-captions');
  for(const [key,text] of [['labels','Label'],['subtitles','Text']]){const check=node('input');check.type='checkbox';check.checked=target[key]!==false;check.setAttribute('aria-label',label+' '+text);check.onchange=()=>{target[key]=check.checked;edited();};fields.append(labeled(text,check));}
  return fields;
 }
 function adoptConfiguration(data){
- outputs=structuredClone(data.outputs).map(output=>({...output,fadeMode:fadeModes[output.fadeMode]?output.fadeMode:output.fade===false?'none':'original',fadeDurationMs:output.fadeDurationMs??800,blackHoldMs:output.blackHoldMs??120,faceBlur:{enabled:output.faceBlur?.enabled===true,strengthPx:output.faceBlur?.strengthPx??12}}));
+ outputs=structuredClone(data.outputs).map(output=>({...output,fadeMode:fadeModes[output.fadeMode]?output.fadeMode:output.fade===false?'none':'original',fadeDurationMs:output.fadeDurationMs??800,blackHoldMs:output.blackHoldMs??120,faceBlur:{enabled:output.faceBlur?.enabled===true,strengthPx:output.faceBlur?.strengthPx??12},noise:{enabled:output.noise?.enabled===true,strength:output.noise?.strength??50}}));
  channelFadeModes=Object.fromEntries(directChannels.map(([key])=>[key,fadeModes[data.channelFadeModes?.[key]]?data.channelFadeModes[key]:'original']));
  channelFadeTimings=Object.fromEntries(directChannels.map(([key])=>[key,{fadeDurationMs:data.channelFadeTimings?.[key]?.fadeDurationMs??800,blackHoldMs:data.channelFadeTimings?.[key]?.blackHoldMs??120}]));
  channelFaceBlurs=Object.fromEntries(directChannels.map(([key])=>[key,{enabled:data.channelFaceBlurs?.[key]?.enabled===true,strengthPx:data.channelFaceBlurs?.[key]?.strengthPx??12}]));
@@ -185,7 +195,7 @@ function renderCards(){
   const flags=node('div',undefined,'view-options');
   for(const [key,label] of Object.entries({visible:'Show',labels:'Label',subtitles:'Text'})){const check=node('input');check.type='checkbox';check.checked=output[key]!==false;check.onchange=()=>{output[key]=check.checked;edited();};flags.append(labeled(label,check));}
   const fade=select(fadeModes,output.fadeMode,value=>{output.fadeMode=value;output.fade=value!=='none';edited();});fade.setAttribute('aria-label',output.id+' fade');
-  card.append(labeled('Fade',fade),timingFields(output,output.id),faceBlurFields(output.faceBlur,output.id));
+  card.append(labeled('Fade',fade),timingFields(output,output.id),faceBlurFields(output.faceBlur,output.id),noiseFields(output.noise,output.id));
   const remove=node('button','Remove output','remove-output');remove.onclick=()=>{outputs=outputs.filter(x=>x.id!==output.id);edited();renderCards();};
   card.append(flags,remove);$('mapping-cards').append(card);
  }
@@ -250,7 +260,7 @@ async function loadLibrary(more=false){
 function add(){
  if(outputs.length>=64){status('64 outputs are configured.');return;}
  let number=1;while(outputs.some(x=>x.id==='screen-'+number))number++;
- outputs.push({id:'screen-'+number,label:'Output '+number,source:'now',delaySec:0,scene:'any',visible:true,labels:true,subtitles:true,fade:true,fadeMode:'original',fadeDurationMs:800,blackHoldMs:120,faceBlur:{enabled:false,strengthPx:12}});edited();
+ outputs.push({id:'screen-'+number,label:'Output '+number,source:'now',delaySec:0,scene:'any',visible:true,labels:true,subtitles:true,fade:true,fadeMode:'original',fadeDurationMs:800,blackHoldMs:120,faceBlur:{enabled:false,strengthPx:12},noise:{enabled:false,strength:50}});edited();
 }
 function parsePreset(text){
  const data=JSON.parse(text);
@@ -265,6 +275,7 @@ function parsePreset(text){
   if(output.fadeMode!==undefined&&!Object.hasOwn(fadeModes,output.fadeMode))throw Error('Invalid fade mode.');
   for(const field of ['fadeDurationMs','blackHoldMs'])if(output[field]!==undefined&&(!Number.isInteger(output[field])||output[field]<0||output[field]>10000))throw Error('Invalid fade timing.');
   if(output.faceBlur!==undefined&&(typeof output.faceBlur?.enabled!=='boolean'||!Number.isInteger(output.faceBlur.strengthPx)||output.faceBlur.strengthPx<0||output.faceBlur.strengthPx>40))throw Error('Invalid face blur setting.');
+  if(output.noise!==undefined&&(typeof output.noise?.enabled!=='boolean'||!Number.isInteger(output.noise.strength)||output.noise.strength<1||output.noise.strength>100))throw Error('Invalid noise setting.');
  }
  return data;
 }

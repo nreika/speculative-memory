@@ -3,6 +3,10 @@ import {createHmac,randomBytes,scrypt,scryptSync,timingSafeEqual} from 'node:cry
 
 export type GateRole='view'|'capture';
 export const VIEW_COOKIE='sm_pub',CAPTURE_COOKIE='sm_cap',SESSION_MS=12*60*60*1000;
+/** 2026-11-16 (user chose this over a QR code): the phone-camera pass lasts 30 days, so the token link is rarely reopened.
+ * The viewing pass (password) stays 12 h. */
+export const CAPTURE_SESSION_MS=30*24*60*60*1000;
+const sessionMs=(role:GateRole)=>role==='capture'?CAPTURE_SESSION_MS:SESSION_MS;
 
 export function createPasswordVerifier(password:string){
  if(typeof password!=='string'||password.length<8)throw Error('Public password is missing or too short (8+ chars)');
@@ -23,7 +27,7 @@ export function createCookieSigner(secret:string,now:()=>number=Date.now){
  if(typeof secret!=='string'||secret.length<16)throw Error('Public cookie secret is missing or too short');
  const mac=(body:string)=>createHmac('sha256',secret).update(body).digest('base64url');
  return {
-  issue(role:GateRole){const body=`${now()+SESSION_MS}.${role}.${randomBytes(12).toString('base64url')}`;return body+'.'+mac(body);},
+  issue(role:GateRole){const body=`${now()+sessionMs(role)}.${role}.${randomBytes(12).toString('base64url')}`;return body+'.'+mac(body);},
   verify(value:unknown,role:GateRole):boolean{
    if(typeof value!=='string'||value.length>256)return false;
    const parts=value.split('.');if(parts.length!==4)return false;

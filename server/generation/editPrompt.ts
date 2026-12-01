@@ -33,6 +33,15 @@ export const isEdgeCropped = (p?: Pick<PersonInfo, "position" | "pose"> & { head
   return b[0] <= w || 1000 - b[2] <= w || b[1] <= 10;
 };
 
+/** 2026-11-06 (camera-1793946983129-992afc3a): with the head filling ~half the frame the edit model re-composed to a normal
+ * portrait distance (scale ~0.78). A head box taller than 35 % of the frame height (head_box is 0..1000) pins the crop. */
+export const EXTREME_CLOSE_UP_HEAD = 0.35;
+/** Operator direction on a back-facing NOW: the person may turn (the direction wins over the back-view rule). */
+export const DIRECTION_TURN_SENTENCE = "As directed, the person may turn from the back view toward the camera to do this.";
+export const EXTREME_CLOSE_UP_SENTENCE = "Extreme close-up: the camera is very close; keep this exact crop and the person's size, do not pull back.";
+export const isExtremeCloseUp = (people: Array<{ headBox?: PersonInfo["headBox"] }>) =>
+  people.some((p) => { const b = p.headBox; return !!b && b.length === 4 && (b[3] - b[1]) / 1000 > EXTREME_CLOSE_UP_HEAD; });
+
 /** Words that ask for a face, eyes, gaze, mouth or expression: impossible (and harmful) for a person seen from behind. */
 export const FACE_WORDS =
   /\b(?:face[sd]?|facial|eyes?|eyebrows?|gaz\w*|glanc\w*|look(?:s|ing|ed)?|stares?|staring|smil\w*|laugh\w*|grin\w*|frown\w*|mouth|lips?|expression\w*|wink\w*|blink\w*|yawn\w*|talk\w*|speak\w*|chat\w*|sneez\w*)\b/i;
@@ -195,6 +204,9 @@ export interface CoherentEditInput {
   /** Replaces EDIT_ANCHOR (the versioned rulebook framing anchor + the room sentence). */
   anchor?: string;
   tail?: string;
+  /** 2026-11-06: the scene carries an applied operator direction: its action is stated literally (no back-view rewrite, no
+   * "seen from behind" sentences) and a person seen from behind may turn toward the camera to do it. */
+  operatorDirection?: boolean;
 }
 
 /** Which person the action is about (undefined = ambiguous or several). */
@@ -272,6 +284,8 @@ export function constraintSentences(count: number, people: PersonInfo[]): string
 
 /** The whole prompt for a scene with its original people (the normal occupied path). */
 export function composeCoherentEdit(x: CoherentEditInput): string {
+  const turnAllowed = !!x.operatorDirection && x.people.some(isAway);
+  if (x.operatorDirection) x = { ...x, people: x.people.map((p) => (isAway(p) ? { ...p, facing: "" } : p)) };
   const count = x.personCount && x.personCount > 0 ? x.personCount : Math.max(1, x.people.length);
   // QA 13:51: a person cut off at the left edge was re-centred in every scene. Short spans pin the frame position.
   const short = Math.abs(x.spanSec) <= SHORT_SPAN_SEC;
@@ -291,8 +305,11 @@ export function composeCoherentEdit(x: CoherentEditInput): string {
     (x.lead ?? "") + (x.anchor ?? EDIT_ANCHOR),
     temporalSentence(x.spanSec, x.pastContinuity, false, x.people.some((p) => !!p.holding)),
     who,
+    // 2026-11-06 17:5x: EXTREME_CLOSE_UP_SENTENCE is no longer added. All 42 zoomed-in outputs (scale > 1.06) of 15:40-17:45 had
+    // it (with a face reference); none of the 154 without it did. The zoom-out it was added for is now realigned (framingRealign).
     referenceSentence(x.people, x.references),
     coherentAction(x.action, x.people, x.spanSec),
+    turnAllowed ? DIRECTION_TURN_SENTENCE : "",
     movedObjectSentence(splitCorrection(x.action).action),
     // A face/head-only action (blink, gaze) pins the body; a "big movement" sentence would contradict it.
     still ? "Everything except the described head and face movement holds exactly the same pose as in image1; the hands and arms stay where they are." : "",

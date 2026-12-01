@@ -64,9 +64,10 @@ export function personExtrasInEmptyRoom(extras: SceneExtras, empty: boolean): st
 /** Japanese span prefix for a signed distance: "30秒後、", "2分30秒前、". */
 export function jaSpan(distanceSec: number): string {
   const abs = Math.abs(Math.round(distanceSec));
-  const m = Math.floor(abs / 60);
+  const h = Math.floor(abs / 3600);
+  const m = Math.floor((abs % 3600) / 60);
   const sec = abs % 60;
-  return `${m > 0 ? `${m}分` : ""}${sec > 0 || m === 0 ? `${sec}秒` : ""}${distanceSec >= 0 ? "後、" : "前、"}`;
+  return `${h > 0 ? `${h}時間` : ""}${m > 0 ? `${m}分` : ""}${sec > 0 || abs === 0 ? `${sec}秒` : ""}${distanceSec >= 0 ? "後、" : "前、"}`;
 }
 
 /**
@@ -77,6 +78,9 @@ export function jaSpan(distanceSec: number): string {
  * Each `re` must match the WHOLE phrase (anchored, inflections only). A keyword inside a longer phrase never counts:
  * 「椅子に座ったまま机を見る」 is not 「座る」 (2026-10-19: every A scene became "sits down" and lost 「机を見る」).
  */
+/** A hand wave as the operator means it: open palm facing forward, hand raised beside the shoulder, swung from the wrist. */
+export const WAVE_EN = (hand: string) =>
+  `waves ${hand}: the hand is raised beside the shoulder, fingers open and the palm facing forward, swinging left and right from the wrist`;
 export const ACTION_DICT: Array<{ re: RegExp; en: string; ja: string }> = [
   // A single exuberant actor is not merely "playing alone". Match the whole
   // predicate, so another clause still uses the existing compound/full-text path.
@@ -85,7 +89,12 @@ export const ACTION_DICT: Array<{ re: RegExp; en: string; ja: string }> = [
   { re: /^(?:(?:立ち上が|立ちあが)(?:る|って(?:いる|る)|ります)|起立(?:する)?)$/, en: "stands up from the chair", ja: "立ち上がる" },
   { re: /^(?:帰る|帰って(?:いる|る|いく)|帰ろうと(?:する|して(?:いる|る))|かえる)$/, en: "gets ready to leave, picks up their belongings and heads for the exit", ja: "帰ろうとする" },
   { re: /^(?:(?:振り向|ふりむ)(?:く|いて(?:いる|る))|振り返(?:る|って(?:いる|る)))$/, en: "turns around to face the camera", ja: "振り向く" },
-  { re: /^手を振(?:る|って(?:いる|る))$/, en: "waves", ja: "手を振る" },
+  // 2026-11-06 (operator): 「片手を振る」= the open hand (palm), pivoting at the wrist, swung left and right. 「片手を振ってる。」
+  // missed the old 「手を振る」-only pattern and the 4B translation said "wavers one hand". Keep the leading "waves" (other
+  // hand logic keys on it).
+  { re: /^(?:片手|手)を(?:軽く|大きく)?(?:左右に)?振(?:る|って(?:いる|る))$/, en: WAVE_EN("one hand"), ja: "片手を振る" },
+  { re: /^右手を(?:軽く|大きく)?(?:左右に)?振(?:る|って(?:いる|る))$/, en: WAVE_EN("the right hand"), ja: "右手を振る" },
+  { re: /^左手を(?:軽く|大きく)?(?:左右に)?振(?:る|って(?:いる|る))$/, en: WAVE_EN("the left hand"), ja: "左手を振る" },
   { re: /^(?:手を(?:挙げ|上げ|あげ)(?:る|て(?:いる|る))|挙手(?:する)?)$/, en: "raises one hand", ja: "手を挙げる" },
   { re: /^伸び(?:を)?(?:する|して(?:いる|る))$/, en: "stretches", ja: "伸びをする" },
   { re: /^歩(?:く|いて(?:いる|る))$/, en: "walks across the room", ja: "歩く" },
@@ -260,12 +269,20 @@ const CLOTHES_JA: Record<string, string> = {
   shirt: "シャツ", "t-shirt": "Tシャツ", tshirt: "Tシャツ", hoodie: "パーカー", jacket: "ジャケット", cap: "キャップ", hat: "帽子",
   sweater: "セーター", sweatshirt: "スウェット", top: "トップス", coat: "コート", blouse: "ブラウス", dress: "ワンピース", uniform: "制服",
 };
+const SHADE_COLOUR_JA: Record<string, string> = {
+  grey: "グレーの", gray: "グレーの", blue: "青の", green: "緑の", brown: "茶色の", red: "赤の", pink: "ピンクの", yellow: "黄色の",
+  orange: "オレンジの", purple: "紫の", beige: "ベージュの", navy: "紺の", teal: "青緑の",
+};
 export function clothesJa(clothes: string | undefined): string | null {
   const first = String(clothes ?? "").toLowerCase().split(/[,;]| and | with /)[0].trim();
   if (!first) return null;
   const words = first.split(/\s+/).filter((w) => !["a", "an", "the"].includes(w));
   const out: string[] = [];
-  for (const w of words) {
+  for (let i = 0; i < words.length; i += 1) {
+    const w = words[i];
+    // "dark grey" / "light blue": 濃いグレーの / 薄い青の (2026-11-06 caption read 「暗い色のグレーのTシャツ」).
+    const next = words[i + 1];
+    if ((w === "dark" || w === "light") && next && SHADE_COLOUR_JA[next]) { out.push((w === "dark" ? "濃い" : "薄い") + SHADE_COLOUR_JA[next]); i += 1; continue; }
     const ja = CLOTHES_JA[w];
     if (!ja) return null;
     out.push(ja);

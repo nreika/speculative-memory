@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { decideEmptyRoomScenes, sceneSkipPlan, emptyRoomActivityMin, emptyRoomObjectChance, emptyRoomRoll, minutesSince, resolveEmptyScene, EMPTY_ROOM_STAYS, type EmptyRoomSceneDecision } from './emptyRoomDecision';
+import { decideEmptyRoomScenes, isStaysText, samePlan, sceneSkipPlan, emptyRoomActivityMin, emptyRoomObjectChance, emptyRoomRoll, minutesSince, resolveEmptyScene, EMPTY_ROOM_STAYS, type EmptyRoomSceneDecision } from './emptyRoomDecision';
 import { planScenariosLocal } from './vlmClient';
 import { isNoChangeSentence } from './scenarioGuard';
 
@@ -108,12 +108,41 @@ test('planner: per-scene person (behind view only where chosen), object change w
   assert.deepEqual(trace.guard.emptyRoom.map((d: any) => [d.sceneKey, d.personDrawn, d.skipped ?? null, d.skipReason ?? null]), [['gen_a', true, null, null], ['gen_b', false, false, null], ['gen_c', false, false, null]]);
 });
 
-test('planner: no recent person and no recent activity -> every empty scene still generates (the room stays empty)', async (t) => {
+// 2026-11-06 (HANDOVER §8-1): at most ONE empty scene stays unchanged (NOW photo); the others show different small changes.
+const assertDistinctEmpty = (out: Array<{ prediction_prompt: string; skipped?: unknown }>) => {
+  assert.deepEqual(out.map((s) => s.skipped), [undefined, undefined, undefined]);
+  assert.ok(out.filter((s) => isStaysText(s.prediction_prompt)).length <= 1, out.map((s) => s.prediction_prompt).join(' / '));
+  out.forEach((s, i) => out.slice(0, i).forEach((u) => assert.ok(!samePlan(u.prediction_prompt, s.prediction_prompt), `${u.prediction_prompt} == ${s.prediction_prompt}`)));
+  assert.ok(out.every((s) => !/\bperson\b/i.test(s.prediction_prompt)));
+};
+test('planner: no recent person and no recent activity -> every empty scene generates, one may stay, the others differ', async (t) => {
   mockPlanner(t, FRAME, ['The chair turns slightly.', 'The pipes remain exactly as in the input.', 'The bin shifts.']);
   const decisions = decideEmptyRoomScenes({ ...base, captureId: 'cap-x', emptyRoomPersonChance: 1, recentPerson: false, activityMinutesAgo: null });
   const out = await planScenariosLocal({ imageDataUrl: IMG, prompt: 'p', scenarioCount: 3, allowPerson: false, emptyRoomScenes: decisions, detector: { person: false, count: 0, elapsedMs: 0 } });
-  assert.deepEqual(out.map((s) => s.skipped), [undefined, undefined, undefined]);
-  assert.ok(out.every((s) => /room stays empty/i.test(s.prediction_prompt)));
+  assertDistinctEmpty(out);
+  // The planner's own changes are used first; scene B (planner said "remain") is the one unchanged scene.
+  assert.match(out[0].prediction_prompt, /chair turns/);
+  assert.ok(isStaysText(out[1].prediction_prompt));
+  assert.match(out[2].prediction_prompt, /bin shifts/);
+});
+
+test('planner: Presence 0 on every scene -> all empty scenes may stay unchanged (NOW photo)', async (t) => {
+  mockPlanner(t, FRAME, ['No change.', 'No change.', 'No change.']);
+  const decisions = decideEmptyRoomScenes({ ...base, captureId: 'cap-y', emptyRoomPersonChance: 0, recentPerson: false, activityMinutesAgo: null, scenePresence: { gen_a: 0, gen_b: 0, gen_c: 0 } });
+  const out = await planScenariosLocal({ imageDataUrl: IMG, prompt: 'p', scenarioCount: 3, allowPerson: false, emptyRoomScenes: decisions, detector: { person: false, count: 0, elapsedMs: 0 } });
+  assert.ok(out.every((s) => isStaysText(s.prediction_prompt)));
+});
+
+test('planner: three identical "stays" plans, re-plan returns nothing -> pool variants, all distinct', async (t) => {
+  mockPlanner(t, 'An empty office with a desk chair, a door, a paper bag on the desk and a cardboard box.', ['No change.', 'No change.', 'No change.']);
+  const decisions = decideEmptyRoomScenes({ ...base, captureId: 'cap-z', emptyRoomPersonChance: 0.5, recentPerson: false, activityMinutesAgo: null });
+  const trace: any = {};
+  const out = await planScenariosLocal({ imageDataUrl: IMG, prompt: 'p', scenarioCount: 3, trace, allowPerson: false, emptyRoomScenes: decisions, detector: { person: false, count: 0, elapsedMs: 0 }, sceneDistances: [30, 30, -30] });
+  assertDistinctEmpty(out);
+  assert.equal(out.filter((s) => isStaysText(s.prediction_prompt)).length, 1);
+  assert.equal(trace.emptyDistinct.changed.length, 2); // the guard's own templates or the pool
+  const past = out[2];
+  if (!isStaysText(past.prediction_prompt)) assert.match(past.prediction_prompt, /earlier|still/);
 });
 
 test('planner: an occupied frame ignores the empty-room decisions (nothing skipped)', async (t) => {
@@ -173,18 +202,82 @@ test('06:22 reconstructed: objectAllowed=false -> person-only motion in operator
   assert.deepEqual(decisions.map((d) => [d.personDrawn, d.reason, d.objectAllowed, d.objectBlockedReason, d.activityMinutesAgo]), [0, 1, 2].map(() => [true, 'operator_mention', false, 'no_recent_activity', 5]));
   const out = await planScenariosLocal({ imageDataUrl: IMG, prompt: 'p', scenarioCount: 3, allowPerson: true, emptyRoomScenes: decisions, sceneExtras: ARCHIVE_0622.extras,
     detector: { person: false, count: 0, elapsedMs: 0 }, people: [], sceneDistances: [15, 30, -30] });
-  out.forEach((s, i) => {
-    assert.equal(s.prediction_prompt, `The person ${recentPersonPhrase(i)}.`);
+  // 2026-11-06: one back-view family action per scene, different between scenes (not the canned recentPersonPhrase).
+  assert.equal(new Set(out.map((s) => s.prediction_prompt)).size, 3);
+  out.forEach((s) => {
+    assert.match(s.prediction_prompt, /^The person .+, with their back to the camera\.$/);
     assert.doesNotMatch(`${s.prediction_prompt} ${s.scenario_description}`, /bin|lid|収納|蓋/i);
     assert.equal(s.skipped, undefined);
   });
 });
 
-test('06:22 reconstructed without the operator mention: roll-only person (rolls >= 0.3) + objectAllowed=false -> every scene is an empty room (not skipped)', async (t) => {
+test('06:22 reconstructed without the operator mention: roll-only person (rolls >= 0.3) + objectAllowed=false -> every scene generates, at most one unchanged', async (t) => {
   mockPlanner(t, ARCHIVE_0622.frame, ARCHIVE_0622.scenes);
   const decisions = decideEmptyRoomScenes({ ...base, captureId: ARCHIVE_0622.captureId, emptyRoomPersonChance: 0.3, recentPerson: true, activityMinutesAgo: activityMinutesFromRecent(recent0622, now0622) });
   assert.ok(decisions.every((d) => !d.personDrawn && !d.objectAllowed));
   const out = await planScenariosLocal({ imageDataUrl: IMG, prompt: 'p', scenarioCount: 3, allowPerson: true, emptyRoomScenes: decisions,
     detector: { person: false, count: 0, elapsedMs: 0 }, people: [], sceneDistances: [15, 30, -30] });
-  assert.ok(out.every((s) => s.skipped === undefined && /room stays empty/i.test(s.prediction_prompt)));
+  assertDistinctEmpty(out);
+});
+
+// 2026-11-06 (HANDOVER §8-1): mechanical distinctness of empty scenes.
+import { allPresenceZero as apz, emptyRoomVariant, emptyScenesNeedingChange, isUnusableRoomChange, normalizePlan } from './emptyRoomDecision';
+
+test('samePlan / normalizePlan: case, punctuation and articles do not make plans different', () => {
+  assert.equal(normalizePlan('The chair is turned, slightly!'), 'chair turned');
+  assert.ok(samePlan('The chair is turned a few degrees to the right.', 'the chair turned a few degrees to the right'));
+  assert.ok(!samePlan('The chair is turned a few degrees to the right.', 'The door stands slightly ajar.'));
+  assert.ok(isStaysText(EMPTY_ROOM_STAYS) && isStaysText('No change.') && isStaysText('') && !isStaysText('The bag has slumped to one side.'));
+  assert.ok(isStaysText('The curtain is still fully drawn, with no visible movement from the previous moment.'));
+  assert.ok(isUnusableRoomChange('indicating a small electronic device is powered on') && isUnusableRoomChange('The monitor shows a dark screen.') && !isUnusableRoomChange('The door stands ajar.'));
+});
+
+test('emptyScenesNeedingChange: at most one unchanged scene (planner-declared first, else lowest objectRoll); duplicates change', () => {
+  const S = EMPTY_ROOM_STAYS;
+  assert.deepEqual(emptyScenesNeedingChange({ texts: [S, S, S], candidates: [0, 1, 2], decisions: [{ emptyRoomPersonChance: 0.3, objectRoll: 0.9 }, { emptyRoomPersonChance: 0.3, objectRoll: 0.1 }, { emptyRoomPersonChance: 0.3, objectRoll: 0.5 }] }), { change: [0, 2], keepStays: 1 });
+  assert.deepEqual(emptyScenesNeedingChange({ texts: [S, S, S], candidates: [0, 1, 2], plannerNoChange: new Set([2]) }), { change: [0, 1], keepStays: 2 });
+  assert.deepEqual(emptyScenesNeedingChange({ texts: ['The door stands ajar.', 'THE DOOR stands ajar!', 'The bag moved.'], candidates: [0, 1, 2] }), { change: [1], keepStays: null });
+  // person scene 0 is not a candidate but still counts for duplicates
+  assert.deepEqual(emptyScenesNeedingChange({ texts: ['The box shifts.', 'The box shifts.', S], candidates: [1, 2] }), { change: [1], keepStays: 2 });
+  assert.deepEqual(emptyScenesNeedingChange({ texts: [S, S, S], candidates: [0, 1, 2], allStaysAllowed: true }), { change: [], keepStays: null });
+  assert.ok(apz([{ emptyRoomPersonChance: 0 }, { emptyRoomPersonChance: 0 }, { emptyRoomPersonChance: 0 }], 3));
+  assert.ok(!apz([{ emptyRoomPersonChance: 0 }, { emptyRoomPersonChance: 0.4 }, { emptyRoomPersonChance: 0 }], 3));
+});
+
+test('emptyRoomVariant: only objects named in the scene, different per scene, past = earlier state, foreground object never moves', () => {
+  const scene = 'A dark office with a desk chair, a door, a paper bag on the desk and a cardboard box.';
+  const a = emptyRoomVariant(scene, 30, 0, [])!;
+  const b = emptyRoomVariant(scene, 30, 1, [a])!;
+  const c = emptyRoomVariant(scene, -30, 2, [a, b])!;
+  assert.ok(a && b && c);
+  assert.ok(!samePlan(a, b) && !samePlan(a, c) && !samePlan(b, c));
+  assert.doesNotMatch(c, /:/); // past form: plain earlier state, no colon tail (QA 16:04:00)
+  for (const t of [a, b, c]) assert.doesNotMatch(t, /\b(?:curtain|blind|laptop|cable|person|light|shadow)\b/i);
+  assert.equal(emptyRoomVariant('Bare white walls.', 30, 0, []), null);
+  assert.equal(emptyRoomVariant('An office with a chair in the foreground.', 30, 0, [], 'the backrest of a chair'), null);
+});
+
+
+// Live capture 2026-11-06_15-28-25 (camera-1793946505257): empty NOW, recent person, Presence A 0.73 / B 0.28 / C 0.39. The planner's scene
+// named a person (removed -> "An empty room."), A became a canned phrase and B = C = "The room stays empty ...".
+test('live 15:28:25: empty NOW + recent person + Presence 0.73/0.28/0.39 -> three distinct texts, at most one unchanged, A from the family pool', async (t) => {
+  const raw = 'A cluttered office desk with two monitors, a keyboard, and various objects; a person in a white shirt is visible in the background, seated and facing side.';
+  mockPlanner(t, raw, [
+    'The person in the white shirt has shifted their head slightly to the right, looking at the monitors, while their hands remain on the desk.',
+    'The person in the white shirt leans back in the chair.',
+    'The person in the white shirt was typing on the keyboard.',
+  ]);
+  const decisions = decideEmptyRoomScenes({ ...base, captureId: 'camera-1793946505257', emptyRoomPersonChance: 0.73, recentPerson: true, activityMinutesAgo: 6,
+    scenePresence: { gen_a: 0.734177, gen_b: 0.28, gen_c: 0.39 } }).map((d, i) => ({ ...d, personDrawn: i === 0 }));
+  const trace: any = {};
+  const out = await planScenariosLocal({ imageDataUrl: IMG, prompt: 'p', scenarioCount: 3, trace, allowPerson: true, emptyRoomScenes: decisions,
+    detector: { person: false, count: 0, elapsedMs: 0, raw: '{"people": [], "belongings": [{"name": "white paper bag", "on": "desk"}, {"name": "green cable", "on": "floor"}]}' },
+    people: [], sceneDistances: [30, 30, -30] });
+  assert.deepEqual(out.map((s) => s.skipped), [undefined, undefined, undefined]);
+  assert.match(out[0].prediction_prompt, /^The person .+with their back to the camera/);
+  assert.doesNotMatch(out[0].prediction_prompt, /stands quietly|sits quietly|walks slowly|stretches both arms forward over the desk and rolls the shoulders|takes a visible object/);
+  const texts = out.map((s) => s.prediction_prompt);
+  texts.forEach((x, i) => texts.slice(0, i).forEach((u) => assert.ok(!samePlan(u, x), `${u} == ${x}`)));
+  assert.ok(texts.filter((x) => isStaysText(x)).length <= 1, texts.join(' / '));
+  assert.ok(texts.slice(1).every((x) => !/\bperson\b/i.test(x)));
 });

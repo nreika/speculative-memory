@@ -7,7 +7,9 @@ export const FIXED_LIGHTING = 'Keep the exact input exposure, brightness, lighti
 
 /** Remove environmental colour/exposure edits, without discarding the person's action in the same sentence. */
 export function withoutLightingChanges(text: string): string {
-  const forbidden = /\b(?:light(?:ing)?|brightness|exposure|white balance|colou?r temperature|shadows?|lamps?|sunlight|daylight)\b|\b(?:brighter|dimmer|darker|warmer|cooler)\b/i;
+  // "light blue / light grey / light-coloured" are clothes colours, not lighting (2026-11-06 17:27 B: the whole direction "... by a
+  // person wearing a light blue T-shirt" was removed and the scene became "Keep the scene exactly as in the input").
+  const forbidden = /\b(?:light(?:ing)?(?![\s-]+(?:blue|grey|gray|green|brown|pink|yellow|purple|beige|orange|red|navy|colou?red|toned|wash(?:ed)?)\b)|brightness|exposure|white balance|colou?r temperature|shadows?|lamps?|sunlight|daylight)\b|\b(?:brighter|dimmer|darker|warmer|cooler)\b/i;
   if (!forbidden.test(text)) return text;
   return text.split(/(?<=[.!?;])\s+|\s+and\s+|,\s*(?:and\s+)?/i)
     .filter(part => !forbidden.test(part))
@@ -36,6 +38,13 @@ const clothingWords = (text: string) => (text.toLowerCase().match(/[\p{L}\p{N}]+
 const PERSON_WORDS = new Set(['person','woman','man','individual','actor','girl','boy','visitor','she','he']);
 
 /** Resolve only an explicit, unambiguous clothing description; never guess from a colour on a nearby item. */
+/** Back view for the planned-action check: the ACTOR's facing, not "anybody faces away" (2026-11-06 17:17:54 C: a background
+ * person faced away, so the side-facing actor's 「後ろを振り返る」 was never checked). Unknown actor: any person facing away. */
+export function actionBackView(prediction: string, people: PersonInfo[], recentPersonScene: boolean): boolean {
+  if (recentPersonScene) return true;
+  const actor = uniqueActionPerson(prediction, people);
+  return actor ? actor.facing === 'away' : people.some((p) => p.facing === 'away');
+}
 export function uniqueActionPerson(prediction: string, people: PersonInfo[]): PersonInfo | undefined {
   if (people.length === 1) return people[0];
   const wardrobes = people.map(p => new Set(clothingWords(p.clothes)));

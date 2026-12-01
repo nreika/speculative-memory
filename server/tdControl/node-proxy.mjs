@@ -4,10 +4,12 @@ import path from 'node:path';
 import net from 'node:net';
 import {fileURLToPath} from 'node:url';
 import {guidePage} from './guide-render.mjs';
+import {lanPeerOk} from '../network/lanPeer.mjs';
 const MAX_BODY=36*1024*1024;
-const ACTIONS=new Set(['settings.apply','generation.resume','generation.pause','generation.generate','generation.cancel','scenario.load','scenario.play','scenario.pause','scenario.stop','input.select','input.release','display.layout','display.shuffle','display.reset','display.show','display.hide','project.save']);
+const ACTIONS=new Set(['settings.apply','generation.resume','generation.pause','generation.generate','generation.cancel','scenario.load','scenario.play','scenario.pause','scenario.stop','scenario.next','input.select','input.release','display.layout','display.shuffle','display.reset','display.show','display.hide','project.save']);
 
 function privatePeer(address='') {
+  if(lanPeerOk(address))return true;
   address=address.replace(/^::ffff:/,'');
   if(address==='::1'||address.startsWith('127.'))return true;
   if(net.isIP(address)===4){const [a,b]=address.split('.').map(Number);return a===100&&b>=64&&b<=127;}
@@ -22,7 +24,7 @@ export function installTdBrowserControl(app, options={}) {
   const allowedHosts=new Set(options.allowedHosts||(process.env.TD_CONTROL_ALLOWED_HOSTS||'localhost:3000,127.0.0.1:3000').split(',').map(x=>x.trim()));
   for(const host of allowedHosts){const parsed=new URL('http://'+host);if(parsed.host!==host||parsed.port!=='3000'||parsed.pathname!=='/'||parsed.search||parsed.hash||parsed.username||parsed.password||!(parsed.hostname==='localhost'||privatePeer(parsed.hostname)||/^[a-z0-9-]+\.[a-z0-9-]+\.ts\.net$/.test(parsed.hostname)))throw Error('Invalid TD control allowed Host');}
   const token=fs.readFileSync(file,'utf8').trim();if(token.length<32)throw Error('Invalid TD control bridge token');
-  const files=new Map([['/control','index.html'],['/control/','index.html'],['/control/mapping','mapping.html'],['/control/mapping/','mapping.html'],['/control/history','history.html'],['/control/history/','history.html'],...['control.css','control.mjs','player.css','output.mjs','timeline.mjs','mapping.css','mapping.mjs','history.css','history.mjs','history-model.mjs','face-blur.mjs'].map(f=>['/control/'+f,f])]);
+  const files=new Map([['/control','index.html'],['/control/','index.html'],['/control/mapping','mapping.html'],['/control/mapping/','mapping.html'],['/control/history','history.html'],['/control/history/','history.html'],...['control.css','control.mjs','player.css','output.mjs','timeline.mjs','noise.mjs','mapping.css','mapping.mjs','history.css','history.mjs','history-model.mjs','face-blur.mjs','cutout.mjs','cutout-geometry.mjs'].map(f=>['/control/'+f,f])]);
   const repo=options.repoRoot||path.resolve(assets,'..','..');
   const readText=f=>{try{return fs.readFileSync(f,'utf8');}catch{return null;}};
   const guideFile=path.join(repo,'scripts','operator-scenario','SCENARIO-AUTHORING-GUIDE.md');const versionsFile=path.join(repo,'docs','versions.json');
@@ -50,8 +52,8 @@ export function installTdBrowserControl(app, options={}) {
       res.setHeader('Content-Security-Policy',"default-src 'self'; img-src 'self' data:; script-src 'self'; style-src 'self'; frame-ancestors 'self'; connect-src 'self'");
       res.type(types[path.extname(name)]);return res.sendFile(path.join(assets,name));
     }
-    const get=req.method==='GET'&&/^\/api\/td-control\/(state|input-preview(?:\/stream)?|outputs(?:\/[1-4])?)$/.test(route);
-    const post=req.method==='POST'&&/^\/api\/td-control\/(action|scenario-upload|scenario-submission)$/.test(route);
+    const get=req.method==='GET'&&/^\/api\/td-control\/(state|input-preview(?:\/stream)?|outputs(?:\/[1-4])?|reference-names)$/.test(route);
+    const post=req.method==='POST'&&/^\/api\/td-control\/(action|scenario-upload|scenario-submission|reference-frame)$/.test(route);
     if(!get&&!post)return res.status(404).json({ok:false,error:'Unknown control route'});
     if(url.search)return res.status(400).json({ok:false,error:'Query parameters are not supported'});
     if(post){

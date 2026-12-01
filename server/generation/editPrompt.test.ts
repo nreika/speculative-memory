@@ -273,3 +273,23 @@ test('recent person from behind: concrete description + same-person reference; n
  t.mock.restoreAll();
  assert.equal(out,IMG);assert.equal(calls,0);assert.match(String(trace.editInstruction),/no edit: empty room/);
 });
+
+test('extreme close-up: no "Extreme close-up" sentence any more (2026-11-06: it came with every zoomed-in output)',async()=>{
+ const action='The person rests the chin on the right hand.';
+ const close=composeCoherentEdit({action,people:[{...toward,holding:undefined,headBox:[300,80,650,560]}],personCount:1,tone:.3,presence:.6,spanSec:30});
+ assert.doesNotMatch(close,/Extreme close-up|do not pull back/);
+});
+
+test('operator direction on a back-facing NOW: the action is stated literally, no back-view sentences, the turn is allowed',async()=>{
+ const {DIRECTION_TURN_SENTENCE,EXTREME_CLOSE_UP_SENTENCE}=await import('./editPrompt');
+ const blue:PersonInfo={position:'center front',pose:'seated in a chair',clothes:'blue shirt',facing:'away',hair:'short black hair',headBox:[350,60,650,520]};
+ const action='The person in blue films toward the camera with a smartphone.';
+ const p=composeCoherentEdit({action,people:[blue],personCount:1,tone:.6,presence:.6,spanSec:30,operatorDirection:true,anchor:'ANCHOR.'});
+ assert.match(p,/films toward the camera with a smartphone/);
+ assert.doesNotMatch(p,/seen from behind|face never visible|stay seen from behind|back of head/);
+ assert.ok(p.includes(DIRECTION_TURN_SENTENCE));
+ assert.ok(p.startsWith('ANCHOR.'));assert.ok(!p.includes(EXTREME_CLOSE_UP_SENTENCE));
+ // Without the direction the back-view rules stay.
+ const q=composeCoherentEdit({action,people:[blue],personCount:1,tone:.6,presence:.6,spanSec:30});
+ assert.match(q,/seen from behind/);assert.doesNotMatch(q,/may turn from the back view/);
+});

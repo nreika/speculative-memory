@@ -34,7 +34,7 @@ interface Options {
  readSceneDetails?:(identity:{captureId:string;sceneKey:string;imageUrl:string})=>{predictionPrompt?:string;imagePromptFull?:string;referenceNote?:string}|undefined;
  /** Recent browser-side display problems (one short line per screen+kind with a count) for the Errors panel. */
  readDisplayErrors?:()=>string[];
- latestOutcome?:()=>{result:string;errorMessage?:string|null;captureId:string}|undefined;
+ latestOutcome?:()=>{result:string;errorMessage?:string|null;captureId:string;endedAt?:string}|undefined;
  readFadeMode?:(id:string)=>Promise<NonNullable<BrowserDisplaySnapshot['view']>['fadeMode']>;
  readFadeTiming?:(id:string)=>Promise<{fadeDurationMs:number;blackHoldMs:number}|undefined>;
  readFaceBlur?:(id:string)=>Promise<{enabled:boolean;strengthPx:number}|undefined>;
@@ -46,6 +46,12 @@ interface Options {
  readOutputIds?:()=>Promise<string[]>|string[];
  /** Returns the IDs without private reference metadata; scenario person_refs rows fail when any are missing. */
  checkPersonReferences?:(ids:string[])=>Promise<string[]>;
+ /** CSV ref_image rows: saved REFERENCE CUTOUT name -> newest upload ID with that name. */
+ resolveReferenceNames?:(names:string[])=>Promise<{ids:string[];missing:string[]}>;
+ /** MAIN Cutout "Saved references": the names ref_image can use, newest first (same rule as resolveReferenceNames). */
+ listReferenceNames?:()=>Promise<{name:string;id:string;imageUrl:string|null;versions:number}[]>;
+ /** CSV ref_image files: store a PNG/JPEG next to the CSV as an upload (same content + name -> same ID) and return its ID. */
+ registerReferenceImage?:(input:{filename:string;imageDataUrl:string})=>Promise<string>;
  /** G-27 run archive (exact CSV copy + sidecar + scenario-runs.jsonl); defaults to <logsDirectory>/scenario-runs. */
  scenarioRuns?:ScenarioRunArchive;
  /** Where scenario-runs live when scenarioRuns is not given (default <directory>/logs). */
@@ -135,7 +141,9 @@ export async function createNativeOperator(options:Options){
   }catch(error){console.warn('[input] resync failed: '+String((error as Error)?.message??error));}
  };
  const cancelledRequests=new Set<string>();
- let recordingBusy=false,lastRecordAt=0,lastFrameKey='';
+ let recordingBusy=false,lastRecordAt=0,lastFrameKey='',recordingFailingSince=0,recordingLastLog=0;
+ // Transient bridge stalls: one info line per minute; console.error only once the failure has persisted > 60 s.
+ const logRecordingFailure=(error:unknown)=>{const now=Date.now();if(!recordingFailingSince)recordingFailingSince=now;if(now-recordingLastLog<60000)return;recordingLastLog=now;const persisted=now-recordingFailingSince>60000;(persisted?console.error:console.info)('[recording]',persisted?error:String((error as Error)?.message??error));};
  const log=(row:Record<string,unknown>)=>{void fs.appendFile(path.join(options.directory,'scenario-events.jsonl'),JSON.stringify({utc:new Date().toISOString(),...row})+'\n').catch(()=>{logError='Scenario log could not be saved';});};
  const scenarioSettings=createOperatorScenarioSettings({state:{scenarioAction:input=>state.scenarioAction(input),readSettingsSnapshot:()=>state.readSettingsSnapshot(),readSubmissionHold:()=>state.readSubmissionHold()},checkPersonReferences:options.checkPersonReferences});
  const runs=options.scenarioRuns??createScenarioRunArchive({logsDirectory:options.logsDirectory??path.join(options.directory,'logs')});
@@ -157,7 +165,7 @@ export async function createNativeOperator(options:Options){
   return errors;
  };
  const outputMapping:OperatorScenarioOptions['outputMapping']=options.outputMapping&&{...options.outputMapping,apply:async patches=>{await options.outputMapping!.apply(patches);const s=scenario.status();if(!s.previewOnly)runOutputs.push(...patches.map(p=>({atSec:Math.round(s.elapsedSec*10)/10,...structuredClone(p)})));}};
- const scenario=createOperatorScenario({setLayout:layout=>state.setDisplay({layout}).then(()=>{}),generate:command=>submit(command),event:log,outputMapping,settings:loggedSettings,finished:info=>onScenarioFinished(info)});
+ const scenario=createOperatorScenario({resolveReferenceNames:options.resolveReferenceNames,setLayout:layout=>state.setDisplay({layout}).then(()=>{}),generate:command=>submit(command),event:log,outputMapping,settings:loggedSettings,finished:info=>onScenarioFinished(info)});
  /** The live run the next/current native capture belongs to (tag for capture-events rows). */
  const scenarioRunTag=():ScenarioRunTag|undefined=>{const s=scenario.status();return s.ownsLayout&&!s.previewOnly&&s.runId&&playingCsv?{runId:s.runId,scenarioId:s.scenarioId,csvSha:playingCsv.sha}:undefined;};
  const csvPath=(file:string)=>path.join(options.directory,'scenarios',...file.split('/'));
@@ -167,6 +175,23 @@ export async function createNativeOperator(options:Options){
   // Read the exact text before the check so the archived copy is the text this plan was parsed from.
   const text=await fs.readFile(csvPath(file),'utf8').catch(()=>undefined);
   const checked=await library.check(file).catch(error=>{if(error instanceof ScenarioFormatError)recordFormatFailure(file,error);throw error;});
+  // ref_image files next to the CSV become uploads now (the same file again reuses its upload), so the row only switches IDs at its second.
+  const fileErrors:{row:number;column:string;severity:'error';message:string}[]=[];
+  for(const cue of checked.plan.cues)if(cue.refImages?.fileImages?.length){
+   const rowNo=Number(/^row-(\d+)$/.exec(cue.id)?.[1]??0),ids:string[]=[];
+   for(const {file,imageDataUrl} of cue.refImages.fileImages){
+    try{if(!options.registerReferenceImage)throw Error('reference image store is unavailable');ids.push(await options.registerReferenceImage({filename:path.posix.basename(file),imageDataUrl}));}
+    catch(error){fileErrors.push({row:rowNo,column:'value',severity:'error',message:`Reference image ${file} could not be stored: ${String((error as Error)?.message??error)}`});}
+   }
+   cue.refImages.ids=ids;delete cue.refImages.fileImages;
+  }
+  if(fileErrors.length){const error=new ScenarioFormatError(fileErrors,checked.formatWarnings);recordFormatFailure(file,error);throw error;}
+  // ref_image names are looked up when the row runs; one not saved yet is only a warning (it can be cut out before that second).
+  for(const cue of checked.plan.cues)if(cue.refImages?.names.length){
+   const rowNo=Number(/^row-(\d+)$/.exec(cue.id)?.[1]??0);
+   let missing:string[];try{missing=options.resolveReferenceNames?(await options.resolveReferenceNames(cue.refImages.names)).missing:cue.refImages.names;}catch{missing=cue.refImages.names;}
+   if(missing.length)checked.formatWarnings.push({row:rowNo,column:'value',severity:'warning',message:`Reference image not saved yet: ${missing.join('|')} (save it in REFERENCE CUTOUT before ${cue.atSec}s)`});
+  }
   scenario.load(checked.plan,file,checked.formatWarnings);loadedCsv=text===undefined?undefined:{file,text,sha:csvSha256(text)};
   return checked;
  }
@@ -208,7 +233,7 @@ export async function createNativeOperator(options:Options){
   return {mode:'manual',interval:70,phase:active?'generating':request?'requested':'idle',captureId:active?.captureId??request?.captureId??'',source:'native',busyFor:active?(Date.now()-Date.parse(active.startedAt))/1000:0,nextTimerTickIn:null,chainDueIn:null};
  };
  state=createOperatorState({file:path.join(options.directory,'state.json'),initial,
-  runtime:async()=>{const source=await readInput(),settings=await state.readSettings(),selected=await options.readScenes(settings.displayTiming);const currentScenario=scenario.status(),outcome=options.latestOutcome?.(),generationError=lastError||(outcome?.result==='failed'?outcome.errorMessage||'Generation failed':'');return {project:'Speculative Memory',capture:{...capture(),mode:settings.mode,interval:settings.intervalSec,nextTimerTickIn:Math.max(0,settings.intervalSec-(Date.now()-lastAttempt)/1000)},scenario:{...currentScenario,...(!currentScenario.ownsLayout?{previewOnly:settings.scenarioPreview}:{})},scenarioLibrary:submissions.decorate(await library.list()),remoteCamera:input.remote(),cameraIndex:storedCameraIndex??null,replay:source?.inputKind==='live-camera'?{active:false}:source?.replay??initial.replay??{active:false},history:(remoteStore.selected?options.readHistoryText?.():'')||(source?.history??initial.history),cost:options.readCost?.()??initial.cost,sceneText:{now:selected.now?.content?.caption??'',a:selected.a?.content?.caption??'',b:selected.b?.content?.caption??'',past:selected.c?.content?.caption??''},captureScenes:Object.fromEntries(['a','b','c'].map(key=>{const content=selected[key]?.content;const details=content?.captureId&&content.sceneKey&&content.imageUrl?options.readSceneDetails?.({captureId:content.captureId,sceneKey:content.sceneKey,imageUrl:content.imageUrl}):undefined;return ['gen_'+key,{captureId:content?.captureId,sceneKey:content?.sceneKey,imageUrl:content?.imageUrl,distanceSecSigned:content?.distanceSecSigned,...(details?{action:details.predictionPrompt,fullPrompt:details.imagePromptFull,references:details.referenceNote}:{})}];})),pendingInput:pendingInput?{...pendingInput}:null,warnings:operatorWarnings.list(),sceneNotes:sceneNotes.snapshot(),errors:[{operator:'input',message:inputError},{operator:'input',message:mismatchError},{operator:'input',message:pendingInputError},{operator:'native',message:generationError},{operator:'native-recording',message:recordingError},{operator:'native-log',message:logError},...(options.readDisplayErrors?.()??[]).map(message=>({operator:'screen',message}))].filter(error=>error.message)};},
+  runtime:async()=>{const source=await readInput(),settings=await state.readSettings(),selected=await options.readScenes(settings.displayTiming);const currentScenario=scenario.status(),outcome=options.latestOutcome?.(),generationError=lastError||(outcome?.result==='failed'?outcome.errorMessage||'Generation failed':'');return {project:'Speculative Memory',capture:{...capture(),mode:settings.mode,interval:settings.intervalSec,nextTimerTickIn:Math.max(0,settings.intervalSec-(Date.now()-lastAttempt)/1000)},scenario:{...currentScenario,...(!currentScenario.ownsLayout?{previewOnly:settings.scenarioPreview}:{})},scenarioLibrary:submissions.decorate(await library.list()),remoteCamera:input.remote(),cameraIndex:storedCameraIndex??null,replay:source?.inputKind==='live-camera'?{active:false}:source?.replay??initial.replay??{active:false},history:(options.readHistoryText?.()||'')||(source?.history??initial.history),cost:options.readCost?.()??initial.cost,sceneText:{now:selected.now?.content?.caption??'',a:selected.a?.content?.caption??'',b:selected.b?.content?.caption??'',past:selected.c?.content?.caption??''},captureScenes:Object.fromEntries(['a','b','c'].map(key=>{const content=selected[key]?.content;const details=content?.captureId&&content.sceneKey&&content.imageUrl?options.readSceneDetails?.({captureId:content.captureId,sceneKey:content.sceneKey,imageUrl:content.imageUrl}):undefined;return ['gen_'+key,{captureId:content?.captureId,sceneKey:content?.sceneKey,imageUrl:content?.imageUrl,distanceSecSigned:content?.distanceSecSigned,...(details?{action:details.predictionPrompt,fullPrompt:details.imagePromptFull,references:details.referenceNote}:{})}];})),pendingInput:pendingInput?{...pendingInput}:null,warnings:operatorWarnings.list(),sceneNotes:sceneNotes.snapshot(),errors:[{operator:'input',message:inputError},{operator:'input',message:mismatchError},{operator:'input',message:pendingInputError},{operator:'native',message:generationError},{operator:'native-recording',message:recordingError},{operator:'native-log',message:logError},...(options.readDisplayErrors?.()??[]).map(message=>({operator:'screen',message}))].filter(error=>error.message)};},
   delegate:async(action,data,context)=>{
    if(action==='generation.generate'){const accepted=await submit({requestId:context.requestId,source:'manual'});return {message:'Manual generation accepted · '+accepted.captureId};}
    if(action==='generation.cancel'){const active=generation.status().active;if(active){cancelledRequests.add(active.requestId);while(cancelledRequests.size>128)cancelledRequests.delete(cancelledRequests.values().next().value!);}options.cancel();return {message:'Cancellation requested'};}
@@ -258,7 +283,7 @@ export async function createNativeOperator(options:Options){
   },readSettings:()=>state.readSettings() as any,readSettingsSnapshot:()=>state.readSettingsSnapshot() as any,
   readScenario:()=>scenario.ownsLayout()&&scenario.canGenerate()?scenario.captureSnapshot():undefined,
   preflightPersonReferences:options.preflightPersonReferences,
-  fetchFrame:async()=>{const frame=await input.readFrame();if(frame.sourceParams.source==='live-camera')lastFrameKey=frame.sha256+':'+frame.sourceParams.capturedAt;return frame;},invokeGenerate:options.invokeGenerate,
+  fetchFrame:async()=>{const frame=await input.readFrame().catch(e=>{if((e as any)?.code!=='TIMEOUT')throw e;return input.readFrame();});if(frame.sourceParams.source==='live-camera')lastFrameKey=frame.sha256+':'+frame.sourceParams.capturedAt;return frame;},invokeGenerate:options.invokeGenerate,
   consumeOneShot:async(value:any)=>{await state.consumeOneShot(value);if(value.scenarioReceipt)scenario.acknowledge(value.scenarioReceipt);}
  });
 
@@ -333,12 +358,69 @@ export async function createNativeOperator(options:Options){
   const presented=options.presentOutput?await Promise.all(routed.map(async item=>({...item,...await options.presentOutput!(item),view:item.view}))):routed;
   return {schema:1,scenes,outputs:presented};
  }
+ /**
+  * One still for the MAIN cutout tool (reference images only; never a NOW frame, nothing is recorded).
+  * aux = a laptop camera other than the live input (bridge aux-frame), remote = the phone's latest frame even when not selected, input = the current input preview.
+  */
+ async function referenceFrame(payload:any){
+  const source=payload?.source;
+  if(!payload||typeof payload!=='object'||Object.keys(payload).some(k=>!['source','cameraIndex'].includes(k))||!['aux','remote','input'].includes(source))return {status:400,body:{ok:false,error:'source is aux, remote or input'}};
+  if(source==='aux'){
+   const index=payload.cameraIndex;if(!Number.isInteger(index)||index<0||index>3)return {status:400,body:{ok:false,error:'cameraIndex is 0..3'}};
+   if(!input.readAuxFrame)return {status:501,body:{ok:false,error:'Second laptop camera is not available in this build'}};
+   try{const f=await input.readAuxFrame(index);return {body:{ok:true,source,cameraIndex:index,dataUrl:f.image,width:f.width,height:f.height,capturedAt:f.capturedAt}};}
+   catch(error){const e=error as any;
+    // 404 = the laptop bridge has no aux-frame endpoint yet (docs/LAPTOP-AUX-CAMERA.md).
+    if(e?.httpStatus===404)return {status:501,body:{ok:false,error:'The laptop bridge does not provide a second camera yet (update native_input.py: docs/LAPTOP-AUX-CAMERA.md)'}};
+    if(e?.httpStatus===409)return {status:409,body:{ok:false,error:`Laptop camera ${index} is the live input or busy; choose another camera`}};
+    return {status:502,body:{ok:false,error:'Second camera: '+String(e?.message??error)}};}
+  }
+  if(source==='remote'){
+   const f=remoteStore.latest();if(!f)return {status:409,body:{ok:false,error:'No phone frame received yet'}};
+   return {body:{ok:true,source,dataUrl:'data:image/jpeg;base64,'+f.image.toString('base64'),width:f.width,height:f.height,capturedAt:new Date(f.receivedAtMs).toISOString(),stale:remoteStore.state()==='stale'}};
+  }
+  const p=await input.readPreview();
+  return {body:{ok:true,source,dataUrl:p.dataUrl,capturedAt:new Date(p.observedAtMs).toISOString()}};
+ }
+ const generating=()=>!!(options.isBusy()||generation.status().active);
+ /**
+  * NEXT at a CSV wait row, from MAIN or the Stream Deck. Not waiting -> not_waiting; waiting while a capture/generation runs
+  * (the scheduler's busy signals) -> generating, the wait stays. Every attempt is logged to scenario-events and the console.
+  */
+ function scenarioNext(source:'main'|'streamdeck'):{advanced:boolean;segment?:number;reason?:'not_waiting'|'generating'}{
+  const s=scenario.status(),base={runId:s.runId,scenarioId:s.scenarioId,source,cueId:s.waiting?.cueId??null};
+  if(s.state==='waiting'&&generating()){
+   console.log(`[scenario] next (${source}) refused: a generation is running`);
+   log({event:'wait.next.refused',...base,reason:'generating'});
+   return {advanced:false,reason:'generating'};
+  }
+  const result=scenario.next({source});
+  if(result.advanced)console.log(`[scenario] next (${source}) ${s.waiting?.label?`"${s.waiting.label}" `:''}released after ${Math.round(s.waiting?.waitingSec??0)}s -> segment ${result.segment}/${s.segments}`);
+  else{console.log(`[scenario] next (${source}) ignored: ${result.reason} (state ${s.state})`);log({event:'wait.next.refused',...base,reason:result.reason});}
+  return result;
+ }
+ /** Polled by the Stream Deck (GET /api/streamdeck/status). ready = a NEXT now would advance. */
+ function streamDeckStatus(){
+  const s=scenario.status(),busy=generating(),waiting=s.state==='waiting'&&!!s.waiting,outcome=options.latestOutcome?.();
+  const text=waiting&&!busy?`WAIT ${s.segment}/${s.segments}`:busy?'GEN':s.state==='running'?`RUN ${Math.ceil(s.segmentRemainingSec??0)}s`:s.state==='paused'?'PAUSE':'IDLE';
+  return {schema:1 as const,ready:waiting&&!busy,waiting,generating:busy,text,
+   scenario:{id:s.scenarioId,state:s.state,previewOnly:s.previewOnly,segment:s.segment,segments:s.segments,waitLabel:s.waiting?.label??null,waitingSec:s.waiting?Math.floor(s.waiting.waitingSec):null,timeoutSec:s.waiting?.timeoutSec??null,elapsedSec:Math.floor(s.elapsedSec),durationSec:s.durationSec},
+   generation:{active:busy,lastResult:outcome&&['completed','failed','cancelled'].includes(outcome.result)?outcome.result:null,lastCaptureId:outcome?.captureId??null,lastEndedAt:outcome?.endedAt??null}};
+ }
  async function handle({method,route,payload}:{method:string;route:string;payload?:any}){
   try{
    if(method==='GET'&&route.endsWith('/state'))return {body:await state.snapshot()};
+   // MAIN "Next ▶": not a stored operator-state command (no receipt); refused with 409 + reason.
+   if(method==='POST'&&route.endsWith('/action')&&payload?.action==='scenario.next'){
+    const result=scenarioNext('main');
+    if(!result.advanced)return {status:409,body:{ok:false,reason:result.reason,error:result.reason==='generating'?'Generation is running; Next is available when it finishes.':'The scenario is not waiting.'}};
+    return {body:{ok:true,segment:result.segment,state:await state.snapshot(),message:`Next · segment ${result.segment}/${scenario.status().segments}`}};
+   }
    if(method==='GET'&&route.endsWith('/input-preview'))return {body:await input.readPreview()};
+   if(method==='GET'&&route.endsWith('/reference-names')){if(!options.listReferenceNames)return {status:503,body:{ok:false,error:'Reference image store is unavailable'}};return {body:{ok:true,items:await options.listReferenceNames()}};}
    if(method==='GET'&&route.includes('/outputs')){const all=await outputs(),slot=/\/outputs\/([1-4])$/.exec(route);return {body:slot?all.outputs[Number(slot[1])-1]:all};}
    if(method==='POST'&&route.endsWith('/scenario-upload'))return {body:await library.upload(payload).catch(error=>{if(error instanceof ScenarioFormatError)recordFormatFailure(String(payload?.csv?.name??''),error);throw error;})};
+   if(method==='POST'&&route.endsWith('/reference-frame'))return await referenceFrame(payload);
    if(method==='POST'&&route.endsWith('/action'))return {body:await state.action(payload)};
    if(method==='POST'&&route.endsWith('/scenario-submission')){
     const inUse=(file:string)=>file===scenario.status().file||file===playingCsv?.file;
@@ -383,9 +465,9 @@ export async function createNativeOperator(options:Options){
    lastRecordAt=Date.now();const frame=await input.readFrame();if(frame.sourceParams.source!=='live-camera')return;
    const key=frame.sha256+':'+frame.sourceParams.capturedAt;if(key===lastFrameKey)return;lastFrameKey=key;
    await options.recordFrame!({image:frame.image,...frame.sourceParams,recordOnly:true,recordId:randomUUID()});
-   recordingError='';
-  })().catch(error=>{recordingError='Live frame recording failed: '+String((error as Error)?.message??error).slice(0,120);console.error('[recording]',error);}).finally(()=>{recordingBusy=false;});
+   recordingError='';recordingFailingSince=0;
+  })().catch(error=>{recordingError='Live frame recording failed: '+String((error as Error)?.message??error).slice(0,120);logRecordingFailure(error);}).finally(()=>{recordingBusy=false;});
  },250);recordTimer.unref();
  const previewStream=(req:any,res:any)=>servePreviewStream(input,async()=>!remoteStore.selected&&(await readInput())?.inputKind==='live-camera',req,res);
- return {inputResync,checkSelection,handle,submissions,previewStream,state,scenario,generation,outputs,scenarioRuns:runs,scenarioRunTag,whenReloaded:()=>reloading,assertCaptureAllowed(captureId:string){const active=generation.status().active;if(!active||active.captureId!==captureId||cancelledRequests.has(active.requestId))throw new OperatorStateError(409,'Generation request was cancelled');},close:()=>{clearInterval(selectionTimer);clearInterval(timer);clearInterval(recordTimer);}};
+ return {inputResync,checkSelection,handle,scenarioNext,streamDeckStatus,submissions,previewStream,state,scenario,generation,outputs,scenarioRuns:runs,scenarioRunTag,whenReloaded:()=>reloading,assertCaptureAllowed(captureId:string){const active=generation.status().active;if(!active||active.captureId!==captureId||cancelledRequests.has(active.requestId))throw new OperatorStateError(409,'Generation request was cancelled');},close:()=>{clearInterval(selectionTimer);clearInterval(timer);clearInterval(recordTimer);}};
 }

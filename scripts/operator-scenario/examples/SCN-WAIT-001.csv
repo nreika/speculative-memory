@@ -1,0 +1,49 @@
+seconds,action,target,value
+0,scenario,,SCN-WAIT-001
+0,instructions,,"30秒ずつ4区間。各区間の終わり（wait 行）で止まり、Stream Deck か MAIN の Next で次へ。生成中は Next が効かない（生成が終わると押せる）。区間1・2・4で生成、区間3は画面の切り替えだけ。最後に生成を止めて終わる。"
+0,loop,,false
+0,mode,,manual
+0,resume,,
+0,distance,A,30
+0,distance,B,60
+0,distance,C,-30
+0,tone,A,0.4
+0,tone,B,0.3
+0,tone,C,0.3
+0,presence,A,0.6
+0,presence,B,0.4
+0,presence,C,0.5
+0,clear_prompt,A,
+0,clear_prompt,B,
+0,clear_prompt,C,
+0,output_source,screen-1,a
+0,output_source,screen-2,b
+0,output_source,screen-3,now
+0,output_source,screen-4,c
+0,output_fade,screen-1,original
+0,output_fade,screen-3,original
+1,note,,"区間1: 最初の生成"
+1,prompt,A,"画面に人がいれば、その人が少し姿勢を直す。"
+1,prompt,B,"画面に人がいれば、その人が飲み物に手を伸ばす。"
+1,prompt,C,"画面に人がいれば、その人がさっきまで画面を見つめていた。"
+2,generate,,
+30,wait,,"区切り1 · 1回目の生成が出たら次へ"
+31,note,,"区間2: A だけ一度きりの指示を足して生成"
+31,one_shot,A,"人が顔を上げて、窓のほうを見る。"
+32,generate,,
+60,wait,,"区切り2 · 2回目の生成が出たら次へ|240"
+61,note,,"区間3: 生成なし。NOW と A の画面を入れ替える"
+61,output_fade,screen-1,crossfade
+61,output_fade,screen-3,crossfade
+62,output_source,screen-1,now
+62,output_source,screen-3,a
+66,output_fade,screen-1,original
+66,output_fade,screen-3,original
+90,wait,,"区切り3 · 画面を見たら次へ（60秒で自動）|60"
+91,note,,"区間4: Tone を上げて最後の生成"
+91,tone,A,0.6
+92,generate,,
+120,wait,,"最後 · 結果を見たら次へで終了"
+121,pause,,
+122,note,,"生成を止めて終了。画面割り当てと設定は元に戻る"
+125,end,,

@@ -1,6 +1,6 @@
 import {buildTurboWorkflow} from './turboCandidate';
 import test from 'node:test';import assert from 'node:assert/strict';import {createHash} from 'node:crypto';
-import {buildSceneReferenceInputs,validateSceneReferenceRequest,sceneReferenceArchiveMetadata,sourceCastIdentityImages,usableHeadCrop,referencePlacement} from './sceneReferenceIntegration';
+import {buildSceneReferenceInputs,validateSceneReferenceRequest,sceneReferenceArchiveMetadata,sourceCastIdentityImages,usableHeadCrop,referencePlacement,referencePeopleCrop} from './sceneReferenceIntegration';
 const id='00000000-0000-4000-8000-000000000001',source='data:image/png;base64,c291cmNl',refImage='data:image/png;base64,cmVm';
 const person={position:'left',pose:'seated',clothes:'white shirt',facing:'away',hair:'long dark'};
 const ref={contentId:id,role:'add-person' as const,sha256:createHash('sha256').update('ref').digest('hex'),imageDataUrl:refImage,people:[{...person,clothes:'blue shirt'}],width:10,height:10,imageUrl:'/captures/browser-output-assets/'+id+'.png',label:'person'};
@@ -71,4 +71,14 @@ test('referencePlacement classifies same-camera frames versus appearance-only cr
  assert.equal(referencePlacement({width:132,height:132},src),'appearance-only');
  assert.equal(referencePlacement({width:640,height:360},src),'same-camera');
  assert.equal(referencePlacement({width:600,height:360},src),'appearance-only');
+});
+
+test('referencePeopleCrop: a same-camera frame is cut to its people so the old spot is not copied (2026-11-06 17:27-17:37 B)',()=>{
+ // The reference frame of 17:27: one person at centre front, head box 0..1000.
+ const r=referencePeopleCrop({width:1280,height:720,people:[{headBox:[440,180,560,360]}]})!;
+ assert.ok(r.x>0&&r.x+r.width<1280,'cropped left and right');assert.ok(r.width*r.height<0.6*1280*720);
+ assert.ok(r.x<=Math.round(440*1.28)&&r.x+r.width>=Math.round(560*1.28),'the head is inside');
+ assert.equal(referencePeopleCrop({width:1280,height:720,people:[{headBox:null}]}),null);
+ assert.equal(referencePeopleCrop({width:1280,height:720,people:[{headBox:[0,0,1000,900]}]}),null);// nearly the whole frame
+ assert.equal(referencePeopleCrop({width:0,height:720,people:[{headBox:[440,180,560,360]}]}),null);
 });

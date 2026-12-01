@@ -49,10 +49,10 @@ test('input-preview/stream: 409 not-live without a native stream handler, delega
 });
 test('authoring guide and versions are served as read-only pages',async()=>{
  const html=response();await handler(request({originalUrl:'/control/guide/'}),html,()=>{});
- assert.equal(html.code,200);assert.match(html.body,/<h1 id="[^"]*">Speculative Memory: Scenario CSV Authoring Guide<\/h1>/);assert.match(html.body,/v1.1 · 2026-10-21/);assert.match(html.body,/Download \.md/);
+ assert.equal(html.code,200);assert.match(html.body,/<h1 id="[^"]*">Speculative Memory: Scenario CSV Authoring Guide<\/h1>/);{const g=JSON.parse(fs.readFileSync(path.resolve('docs','versions.json'),'utf8')).guide;assert.ok(html.body.includes(`v${g.version} · ${g.date}`),'guide header shows the version in docs/versions.json');}assert.match(html.body,/Download \.md/);
  const md=response();await handler(request({originalUrl:'/control/guide/guide.md'}),md,()=>{});assert.equal(md.code,200);assert.match(md.body,/^# Speculative Memory/);
  const css=response();await handler(request({originalUrl:'/control/guide/guide.css'}),css,()=>{});assert.ok(css.file.endsWith('guide.css'));
- const versions=response();await handler(request({originalUrl:'/control/versions.json'}),versions,()=>{});assert.equal(versions.body.manual.version,'1.1');assert.equal(versions.body.guide.version,'1.1');
+ const versions=response();await handler(request({originalUrl:'/control/versions.json'}),versions,()=>{});{const file=JSON.parse(fs.readFileSync(path.resolve('docs','versions.json'),'utf8'));assert.equal(versions.body.manual.version,file.manual.version);assert.equal(versions.body.guide.version,file.guide.version);}
  const denied=response();await handler(request({originalUrl:'/control/guide/',socket:{remoteAddress:'8.8.8.8'}}),denied,()=>{});assert.equal(denied.code,403);
  const other=response();await handler(request({originalUrl:'/control/guide/other.md'}),other,()=>{});assert.equal(other.code,404);
 });

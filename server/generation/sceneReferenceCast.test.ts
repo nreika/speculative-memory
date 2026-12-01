@@ -78,6 +78,16 @@ test('same-camera placement instruction puts the person at the observed position
  assert.match(text,/full frame from this same fixed camera at another time/);assert.match(text,/real size, as a separate full body/);
  assert.doesNotMatch(text,/appearance only, not a room position/);
 });
+test('same-camera placement: an action that places the person (behind ...) decides the spot; every added person stands on real floor (2026-11-06 17:27 B)',()=>{
+ const text=composeSceneReferenceCastInstruction({sourcePeople:[original],references:[{...ref(),placement:'same-camera'}],predictionPrompt:'The person in the dark grey t-shirt is peered at from behind by a person in a light blue T-shirt, who leans in over their shoulder.'});
+ assert.match(text,/do NOT copy their spot from image\d+: place them where the requested action puts them \("from behind" the person they interact with\)/);
+ assert.doesNotMatch(text,/place this person where they stand in image/);
+ assert.match(text,/never on, inside, through or in place of a desk/);
+ assert.match(placementText('same-camera'),/nearest free floor area instead\. The added person stands or sits on the real floor/);
+ assert.match(placementText('appearance-only'),/never on, inside, through or in place of a desk/);
+ const crop=composeSceneReferenceCastInstruction({sourcePeople:[original],references:[{...ref(),placement:'appearance-only'}],predictionPrompt:'The person is peered at from behind by a person in a light blue T-shirt.'});
+ assert.match(crop,/appearance only, not a room position: place them as a separate, complete person where the requested action puts them \("from behind"/);assert.match(crop,/no larger than that person/);
+});
 test('appearance-only placement instruction uses a free spot away from source people',()=>{
  const text=placementText('appearance-only');
  assert.match(text,/appearance only, not a room position/);assert.match(text,/free floor or seat area/);assert.match(text,/must not overlap, replace or merge/);

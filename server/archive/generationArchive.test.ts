@@ -97,6 +97,8 @@ test('an unusable root never throws', () => {
 
 test('temporal labels', () => {
   assert.deepEqual(temporalLabels(150), { temporalOffset: '+150s', temporalLabelJa: '2分30秒先の未来', temporalLabelEn: '2 minutes 30 seconds into the future' });
+  assert.deepEqual(temporalLabels(-86400), { temporalOffset: '-86400s', temporalLabelJa: '24時間前の過去', temporalLabelEn: '24 hours into the past' });
+  assert.deepEqual(temporalLabels(5400), { temporalOffset: '+5400s', temporalLabelJa: '1時間30分先の未来', temporalLabelEn: '1 hour 30 minutes into the future' });
   assert.equal(temporalLabels(-30).temporalLabelJa, '30秒前の過去');
   assert.equal(temporalLabels(-60).temporalLabelEn, '1 minute into the past');
   assert.equal(temporalLabels(0).temporalLabelJa, '現在');

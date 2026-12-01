@@ -3,6 +3,7 @@ import copy
 import math
 import re
 import time
+import unicodedata
 import uuid
 
 SCENES = {'A': 'gen_a', 'B': 'gen_b', 'C': 'gen_c',
@@ -77,7 +78,7 @@ def output_patches(rows):
             if not isinstance(p,dict) or not p or set(p)-{'labels','subtitles'} or any(not isinstance(v,bool) for v in p.values()):raise ValueError('Invalid output target: '+row['id']+' accepts only output_labels / output_subtitles (true or false)')
             continue
         if not isinstance(p,dict) or not p or set(p)-allowed:raise ValueError('Invalid output patch')
-        if 'source' in p and p['source'] not in ('now','a','b','c','actual-past','generated-history','fixed','fixed-sequence','td-1','td-2','td-3','td-4'):raise ValueError('Invalid output source')
+        if 'source' in p and p['source'] not in ('now','a','b','c','actual-past','generated-history','fixed','fixed-sequence','td-1','td-2','td-3','td-4','quad'):raise ValueError('Invalid output source')
         seq={'sequenceFolder','frameSec','startFrame','endFrame','loop'}&set(p)
         if seq:
             if p.get('source')!='fixed-sequence' or not isinstance(p.get('sequenceFolder'),str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]{0,63}',p['sequenceFolder']):raise ValueError('Invalid output sequence')
@@ -108,6 +109,50 @@ def reference_ids(value):
         raise ValueError('Duplicate person reference IDs')
     return ids
 
+REFERENCE_NAME_BAD = re.compile(r'[|\\/:*?"<>\x00-\x1f\x7f]')
+
+REFERENCE_FILE = re.compile(r'.+\.(png|jpe?g)$', re.I)
+
+def reference_names(value):
+    """Names of saved reference cutouts (MAIN REFERENCE CUTOUT); resolved to upload IDs when the cue runs.
+    A name never has an image extension: an item ending in .png/.jpg/.jpeg is a file next to the CSV."""
+    if not isinstance(value, list) or len(value) > MAX_SCENE_PERSON_REFERENCES:
+        raise ValueError('ref_image takes up to %d names joined by |' % MAX_SCENE_PERSON_REFERENCES)
+    names = []
+    for raw in value:
+        name = unicodedata.normalize('NFC', raw).strip() if isinstance(raw, str) else ''
+        if not name or len(name) > 60 or REFERENCE_NAME_BAD.search(name) or name in ('.', '..') or REFERENCE_FILE.fullmatch(name):
+            raise ValueError('ref_image name must be 1-60 characters without | / \\ : * ? " < > (got "%s")' % raw)
+        names.append(name)
+    if len({n.casefold() for n in names}) != len(names):
+        raise ValueError('Duplicate ref_image name')
+    return names
+
+def reference_files(value):
+    """Image files (PNG/JPEG) delivered next to the CSV, as relative paths with /."""
+    if not isinstance(value, list):
+        raise ValueError('Invalid ref_image files')
+    files = []
+    for raw in value:
+        path = unicodedata.normalize('NFC', raw).strip() if isinstance(raw, str) else ''
+        if not REFERENCE_FILE.fullmatch(path) or len(path) > 200 or '\\' in path or ':' in path or path.startswith('/') or '..' in path.split('/') or '|' in path:
+            raise ValueError('ref_image file must be a .png/.jpg/.jpeg path relative to the CSV folder, using / (got "%s")' % raw)
+        files.append(path)
+    if len({f.casefold() for f in files}) != len(files):
+        raise ValueError('Duplicate ref_image file')
+    return files
+
+def reference_images(value):
+    if not isinstance(value, dict) or not {'scene', 'field', 'names'} <= set(value) <= {'scene', 'field', 'names', 'files'} or value['scene'] not in ('a', 'b', 'c') or value['field'] not in ('continuous', 'oneShot'):
+        raise ValueError('Invalid ref_image cue')
+    names = reference_names(value['names'])
+    files = reference_files(value.get('files', []))
+    if len(names) + len(files) > MAX_SCENE_PERSON_REFERENCES:
+        raise ValueError('ref_image takes up to %d names or files joined by |' % MAX_SCENE_PERSON_REFERENCES)
+    if value['field'] == 'oneShot' and not names and not files:
+        raise ValueError('ref_image_once value cannot be empty')
+    return {'scene': value['scene'], 'field': value['field'], 'names': names, 'files': files}
+
 def settings_patch(p):
     """One control-panel setting per cue, shaped like a settings.apply patch."""
     ranges = {'intervalSec': (5, 3600), 'presence': (0, 1), 'tone': (0, 1), 'emptyRoomPersonChance': (0, 1)}
@@ -127,7 +172,7 @@ def settings_patch(p):
         raise ValueError('Invalid scenario scene setting')
     (field, item), = row.items()
     if field == 'distanceSec':
-        item = number(item, 'distanceSec', -3600, 3600)
+        item = number(item, 'distanceSec', -86400, 86400)
     elif field in ('presence', 'tone'):
         item = number(item, field, 0, 1)
     elif field in ('continuousPersonReferenceIds', 'oneShotPersonReferenceIds'):
@@ -135,6 +180,18 @@ def settings_patch(p):
     else:
         raise ValueError('Invalid scenario scene setting')
     return {'scenes': {scene: {field: item}}}
+
+def wait_spec(value):
+    """Segment break: the scenario clock stops until NEXT (or the optional timeout)."""
+    if not isinstance(value, dict) or set(value) - {'label', 'timeoutSec'}:
+        raise ValueError('Invalid wait cue')
+    label = value.get('label', '')
+    if not isinstance(label, str) or len(label.strip()) > 60 or '|' in label:
+        raise ValueError('wait label is at most 60 characters without |')
+    timeout = value.get('timeoutSec')
+    if timeout is not None:
+        timeout = number(timeout, 'wait timeoutSec', 1, 3600)
+    return {'label': label.strip(), 'timeoutSec': timeout}
 
 def validate(document):
     if not isinstance(document, dict) or set(document)-{'version','id','name','durationSec','loop','cues','participantInstructions'}:
@@ -158,7 +215,7 @@ def validate(document):
     out['cues'] = []
     ids = set()
     for cue in cues:
-        if not isinstance(cue, dict) or set(cue)-{'id','atSec','prompts','oneShot','images','layout','generate','note','sceneModes','outputs','settings','hold'}:
+        if not isinstance(cue, dict) or set(cue)-{'id','atSec','prompts','oneShot','images','layout','generate','note','sceneModes','outputs','settings','hold','refImages','wait'}:
             raise ValueError('Unknown cue fields')
         c = copy.deepcopy(cue)
         if not isinstance(c.get('id'), str) or not c['id'] or c['id'] in ids:
@@ -179,6 +236,14 @@ def validate(document):
             raise ValueError('hold is pause or resume')
         if 'settings' in c and 'hold' in c:
             raise ValueError('A cue changes one setting or the hold, not both')
+        if 'refImages' in c:
+            if 'settings' in c or 'hold' in c:
+                raise ValueError('A cue changes one setting or the hold, not both')
+            c['refImages'] = reference_images(c['refImages'])
+        if 'wait' in c:
+            if len(c) != 3:
+                raise ValueError('A wait cue has no other fields')
+            c['wait'] = wait_spec(c['wait'])
         if 'layout' in c:
             if not isinstance(c['layout'], list) or len(c['layout']) != 4:
                 raise ValueError('layout must list DISPLAY 1..4')
@@ -190,7 +255,7 @@ def validate(document):
             raise ValueError('generate must be true or false')
         if 'note' in c and not isinstance(c['note'], str):
             raise ValueError('note must be text')
-        if not any(k in c for k in ('prompts','oneShot','images','layout','note','sceneModes','outputs','settings','hold')) and not c.get('generate'):
+        if not any(k in c for k in ('prompts','oneShot','images','layout','note','sceneModes','outputs','settings','hold','refImages','wait')) and not c.get('generate'):
             raise ValueError('Empty cue: ' + c['id'])
         out['cues'].append(c)
     out['cues'].sort(key=lambda c:c['atSec'])  # stable at equal times

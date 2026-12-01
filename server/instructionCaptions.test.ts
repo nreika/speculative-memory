@@ -13,7 +13,7 @@ test('lookup returns the caption, the real action and the exact image prompt of 
   assert.equal(r.plannedDescription,'30秒後、両腕を高く上げて背伸びをする。');
   assert.equal(r.predictionPrompt,'The person raises both arms high in a stretch.');
   assert.match(r.imagePromptFull!,/raises both arms high in a stretch\.$/);
-  assert.match(r.referenceNote!,/^1 identity reference image\(s\) \(attached\)/);
+  assert.match(r.referenceNote!,/^1 reference image(; crops:|$)/);
   // The shown action is the archived action: the same text the *_prompt.txt / prompts.json hold for this scene.
   const archived=JSON.parse(fs.readFileSync(path.join(dir,id+'_prompts.json'),'utf8')).scenes[0];
   assert.equal(r.predictionPrompt,archived.predictionPrompt);

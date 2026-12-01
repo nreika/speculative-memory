@@ -2,6 +2,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import net from 'node:net';
+import {lanPeerOk} from './network/lanPeer.mjs';
 import {createHash,randomUUID} from 'node:crypto';
 import type {Express} from 'express';
 import {buildBrowserDisplaySnapshot,validateBrowserDisplayContents,isBrowserDisplayImageUrl,type BrowserDisplayContent,type BrowserDisplaySnapshot} from './browserDisplay';
@@ -9,7 +10,9 @@ import {renameRetry} from './renameRetry';
 import {createSequenceLibrary,SEQUENCE_FOLDER,SEQUENCE_MAX_FRAMES,type SequenceLibrary} from './browserOutputSequences';
 
 export const BROWSER_OUTPUT_MAX=64;
-const SOURCES=['now','a','b','c','actual-past','generated-history','fixed','fixed-sequence','td-1','td-2','td-3','td-4'] as const;
+// 'quad' (2026-11-12): this screen shows screen-1..4 in a 2×2 grid; the page embeds those screens (server/tdControl/output.mjs).
+const SOURCES=['now','a','b','c','actual-past','generated-history','fixed','fixed-sequence','td-1','td-2','td-3','td-4','quad'] as const;
+export const QUAD_SCREENS=['screen-1','screen-2','screen-3','screen-4'] as const;
 export type BrowserOutputSource=typeof SOURCES[number];
 export type BrowserOutputFadeMode='original'|'crossfade'|'none';
 export const BROWSER_OUTPUT_FADE_CHANNELS=['current-now','current-a','current-b','current-c','control-output-1','control-output-2','control-output-3','control-output-4'] as const;
@@ -39,6 +42,13 @@ function channelBlurs(raw:unknown,base?:Record<BrowserOutputFadeChannel,BrowserO
  if(raw!==undefined&&(!plain(raw)||Object.keys(raw).some(id=>!BROWSER_OUTPUT_FADE_CHANNELS.includes(id as BrowserOutputFadeChannel))))throw new OutputError(400,'Invalid channel face blurs');
  return Object.fromEntries(BROWSER_OUTPUT_FADE_CHANNELS.map(id=>[id,faceBlur(raw===undefined?undefined:(raw as Record<string,unknown>)[id],base?.[id])])) as Record<BrowserOutputFadeChannel,BrowserOutputFaceBlur>;
 }
+/** Horizontal glitch noise drawn over the image in the browser (server/tdControl/noise.mjs). strength 1..100, 50 = the original look. */
+export interface BrowserOutputNoise {enabled:boolean;strength:number}
+function noise(raw:unknown,base:BrowserOutputNoise={enabled:false,strength:50}):BrowserOutputNoise{
+ if(raw===undefined)return {...base};
+ if(!plain(raw)||Object.keys(raw).some(k=>!['enabled','strength'].includes(k))||Object.hasOwn(raw,'enabled')&&typeof raw.enabled!=='boolean'||Object.hasOwn(raw,'strength')&&(!Number.isInteger(raw.strength)||raw.strength<1||raw.strength>100))throw new OutputError(400,'Invalid noise');
+ return {...base,...raw};
+}
 /** Fixed scenes / routing slots: label badge and text subtitle on or off. Absent → both true. */
 export interface BrowserOutputCaptions {labels:boolean;subtitles:boolean}
 export type BrowserOutputChannelCaptions=Record<BrowserOutputFadeChannel,BrowserOutputCaptions>;
@@ -48,7 +58,7 @@ export function validateChannelCaptions(raw:unknown,base?:Partial<BrowserOutputC
 }
 export interface BrowserOutputConfig {
  id:string;label:string;source:BrowserOutputSource;delaySec:number;scene:'a'|'b'|'c'|'any';
- contentId?:string;visible:boolean;labels:boolean;subtitles:boolean;fade:boolean;fadeMode?:BrowserOutputFadeMode;fadeDurationMs?:number;blackHoldMs?:number;faceBlur?:BrowserOutputFaceBlur;
+ contentId?:string;visible:boolean;labels:boolean;subtitles:boolean;fade:boolean;fadeMode?:BrowserOutputFadeMode;fadeDurationMs?:number;blackHoldMs?:number;faceBlur?:BrowserOutputFaceBlur;noise?:BrowserOutputNoise;
  /** source 'fixed-sequence' only: folder under <data>/sequences, seconds per frame, 1-based start/end (end absent = last), loop. */
  sequenceFolder?:string;frameSec?:number;startFrame?:number;endFrame?:number;loop?:boolean;
  /** Server clock when the sequence was assigned or its settings changed; playback is computed from it. */
@@ -115,7 +125,7 @@ export function validateBrowserOutputs(raw:unknown,base:BrowserOutputConfig[]=[]
  const ids=new Set<string>();
  return raw.map(v=>{
   if(!plain(v))throw new OutputError(400,'Invalid output');
-  fields(v,['id','label','source','delaySec','scene','contentId','visible','labels','subtitles','fade','fadeMode','fadeDurationMs','blackHoldMs','faceBlur',...SEQUENCE_FIELDS]);
+  fields(v,['id','label','source','delaySec','scene','contentId','visible','labels','subtitles','fade','fadeMode','fadeDurationMs','blackHoldMs','faceBlur','noise',...SEQUENCE_FIELDS]);
   if(typeof v.id!=='string'||!idPattern.test(v.id)||ids.has(v.id)||!text(v.label,128)||!SOURCES.includes(v.source)||!Number.isFinite(v.delaySec)||v.delaySec<0||v.delaySec>86400||!['a','b','c','any'].includes(v.scene)||!['visible','labels','subtitles'].every(k=>typeof v[k]==='boolean')||(v.fade!==undefined&&typeof v.fade!=='boolean')||(v.fadeMode!==undefined&&!['original','crossfade','none'].includes(v.fadeMode)))throw new OutputError(400,'Invalid output');
   if(/^td-[1-4]$/.test(v.source)&&v.delaySec!==0)throw new OutputError(400,'TD routing aliases require delaySec 0');
   if(v.source==='fixed'?!text(v.contentId):v.contentId!==undefined)throw new OutputError(400,'Fixed output requires a catalog contentId only');
@@ -123,10 +133,11 @@ export function validateBrowserOutputs(raw:unknown,base:BrowserOutputConfig[]=[]
   const fadeMode:BrowserOutputFadeMode=v.fade===false?'none':v.fadeMode??'original';
   const timing=fadeTiming({...('fadeDurationMs' in v?{fadeDurationMs:v.fadeDurationMs}:{}),...('blackHoldMs' in v?{blackHoldMs:v.blackHoldMs}:{})});
   ids.add(v.id);
-  return {id:v.id,label:v.label,source:v.source,delaySec:v.delaySec,scene:v.scene,...(v.source==='fixed'?{contentId:v.contentId}:{}),...sequence,visible:v.visible,labels:v.labels,subtitles:v.subtitles,fade:fadeMode!=='none',fadeMode,...timing,faceBlur:faceBlur(v.faceBlur,base.find(o=>o.id===v.id)?.faceBlur)};
+  return {id:v.id,label:v.label,source:v.source,delaySec:v.delaySec,scene:v.scene,...(v.source==='fixed'?{contentId:v.contentId}:{}),...sequence,visible:v.visible,labels:v.labels,subtitles:v.subtitles,fade:fadeMode!=='none',fadeMode,...timing,faceBlur:faceBlur(v.faceBlur,base.find(o=>o.id===v.id)?.faceBlur),noise:noise(v.noise,base.find(o=>o.id===v.id)?.noise)};
  });
 }
 function peer(address=''):boolean {
+ if(lanPeerOk(address))return true;
  address=address.replace(/^::ffff:/,'').replace(/^\[|\]$/g,'');
  if(address==='::1')return true;
  if(net.isIP(address)===4){const [a,b]=address.split('.').map(Number);return a===127||a===100&&b>=64&&b<=127;}
@@ -294,7 +305,7 @@ export class BrowserOutputsStore {
  async channelFaceBlur(id:string):Promise<BrowserOutputFaceBlur|undefined>{const blur=BROWSER_OUTPUT_FADE_CHANNELS.includes(id as BrowserOutputFadeChannel)?(await this.configuration()).channelFaceBlurs[id as BrowserOutputFadeChannel]:undefined;return blur?{...blur}:undefined;}
  async channelFadeTiming(id:string):Promise<BrowserOutputFadeTiming|undefined>{const timing=BROWSER_OUTPUT_FADE_CHANNELS.includes(id as BrowserOutputFadeChannel)?(await this.configuration()).channelFadeTimings[id as BrowserOutputFadeChannel]:undefined;return timing?{...timing}:undefined;}
  async channelFadeMode(id:string):Promise<BrowserOutputFadeMode|undefined>{return BROWSER_OUTPUT_FADE_CHANNELS.includes(id as BrowserOutputFadeChannel)?(await this.configuration()).channelFadeModes[id as BrowserOutputFadeChannel]:undefined;}
- async snapshot(id:string,at=this.now()):Promise<(BrowserDisplaySnapshot&{output:BrowserOutputConfig;view:{visible:boolean;labels:boolean;subtitles:boolean;fade:boolean;fadeMode:BrowserOutputFadeMode;fadeDurationMs:number;blackHoldMs:number;fadeOnImageChange:boolean;faceBlur:BrowserOutputFaceBlur};fadeBatch?:BrowserOutputFadeBatch;sequence?:{folder:string;frame:number;start:number;end:number;count:number;frameSec:number;loop:boolean;nextChangeAtMs:number|null};outputStatus:{state:'ready'|'not-ready'|'hidden';reason:string|null}})|null>{
+ async snapshot(id:string,at=this.now()):Promise<(BrowserDisplaySnapshot&{output:BrowserOutputConfig;view:{visible:boolean;labels:boolean;subtitles:boolean;fade:boolean;fadeMode:BrowserOutputFadeMode;fadeDurationMs:number;blackHoldMs:number;fadeOnImageChange:boolean;faceBlur:BrowserOutputFaceBlur;noise:BrowserOutputNoise};fadeBatch?:BrowserOutputFadeBatch;quad?:{screens:string[]};sequence?:{folder:string;frame:number;start:number;end:number;count:number;frameSec:number;loop:boolean;nextChangeAtMs:number|null};outputStatus:{state:'ready'|'not-ready'|'hidden';reason:string|null}})|null>{
   if(!idPattern.test(id))return null;
   const config=await this.configuration(),output=(this.scenarioPreview?.baseRevision===config.revision?this.scenarioPreview.outputs:config.outputs).find(o=>o.id===id);if(!output)return null;
   const pool=await this.catalog(),catalog=pool.value;
@@ -304,6 +315,13 @@ export class BrowserOutputsStore {
   if(tdAlias)for(const key of ['visible','labels','subtitles','fade'] as const)desiredView[key]=desiredView[key]&&(catalog.tdRouting?.view[key]??false);
   let content:BrowserDisplayContent|undefined,scope:string|undefined,reason:string|null=null,sequence:NonNullable<Awaited<ReturnType<SequenceLibrary['current']>>>['sequence']|undefined;
   if(source===undefined)reason='td-routing-unavailable';
+  else if(source==='quad'){
+   // No image of its own: the page lays out the four screens. Each keeps its own fade, captions, face blur and noise.
+   const snapshot=buildBrowserDisplaySnapshot({id:output.id,label:output.label,accent:'#286078',clock:{serverAnchorMs:at,worldAnchorMs:at,rate:1,scope:'browser-output:quad'},selection:{mode:'pinned',contentId:'not-ready'}},[],at);
+   const view={visible:output.visible,labels:output.labels,subtitles:output.subtitles,fade:false,fadeMode:'none' as BrowserOutputFadeMode,fadeDurationMs:0,blackHoldMs:0,fadeOnImageChange:false,faceBlur:faceBlur(output.faceBlur),noise:noise(output.noise)};
+   const outputStatus={state:output.visible?'ready':'hidden',reason:output.visible?null:'hidden'} as const;
+   return {...snapshot,clock:{...snapshot.clock,known:false},output,view,quad:{screens:[...QUAD_SCREENS]},outputStatus,revision:hash({quad:QUAD_SCREENS,output,view,outputStatus})};
+  }
   else if(source==='fixed'){content=pool.byId.get(output.contentId!);scope=content?.scope;}
   else if(source==='fixed-sequence'){
    const now=await this.sequences.current({folder:output.sequenceFolder!,frameSec:output.frameSec??30,startFrame:output.startFrame,endFrame:output.endFrame,loop:output.loop,startedAtMs:output.sequenceStartedAtMs??0,nowMs:at});
@@ -341,7 +359,7 @@ export class BrowserOutputsStore {
   if(!clockKnown)snapshot.temporalRelation='unknown';
   if(reason==='time-unknown')snapshot.selectionStatus='time-unknown';
   const outputStatus={state:!output.visible?'hidden':!source?'not-ready':!desiredView.visible?'hidden':content?'ready':'not-ready',reason:!output.visible?'hidden':reason??(!desiredView.visible?'hidden':null)} as const;
-  const view={...desiredView,visible,fadeMode:desiredView.fade?(output.fadeMode??'original'):'none' as BrowserOutputFadeMode,fadeDurationMs:output.fadeDurationMs??800,blackHoldMs:output.blackHoldMs??120,fadeOnImageChange:output.source==='fixed'||output.source==='fixed-sequence',faceBlur:faceBlur(output.faceBlur)};
+  const view={...desiredView,visible,fadeMode:desiredView.fade?(output.fadeMode??'original'):'none' as BrowserOutputFadeMode,fadeDurationMs:output.fadeDurationMs??800,blackHoldMs:output.blackHoldMs??120,fadeOnImageChange:output.source==='fixed'||output.source==='fixed-sequence',faceBlur:faceBlur(output.faceBlur),noise:noise(output.noise)};
   const fadeBatch=content?.captureId?catalog.fadeBatches?.[content.captureId]:undefined;
   // Generating / failed notice for screens that follow the live NOW/A/B/C sources.
   const standInFor=(['a','b','c'] as const).includes(source as any)&&catalog.standIn?.[source as 'a'|'b'|'c']?source as 'a'|'b'|'c':undefined;

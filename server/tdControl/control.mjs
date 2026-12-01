@@ -91,6 +91,14 @@ function personReferenceRow(scene,kind){
   };
   row.append(input,picker,add,list);return row;
 }
+// REFERENCE CUTOUT (cutout.mjs) adds a saved cutout to a scene through the same field as "+ Person image".
+window.smReferences={add(scene,kind,item){
+  const input=document.querySelector(`[data-setting="scenes.${scene}.${kind}PersonReferenceIds"]`);
+  if(!input||input.disabled||!online||uncertain)throw Error('Scene references cannot be edited right now.');
+  const ids=referenceIds(input);if(ids.includes(item.id))return;
+  if(ids.length>=15)throw Error('Use up to 15 reference images in one field.');
+  personReferenceCatalog.set(item.id,item);editReferenceIds(input,[...ids,item.id]);
+}};
 function renderPersonReferences(){
   for(const row of document.querySelectorAll('.person-references')){
     const input=row.querySelector('[data-setting]'),list=row.querySelector('.person-reference-list'),ids=referenceIds(input);
@@ -126,7 +134,7 @@ async function loadPersonReferenceMetadata(){
 for(const scene of scenes){
   const article=document.createElement('article');
   article.className='scene panel';article.dataset.scene=scene;article.style.setProperty('--scene',colors[scene]);
-  article.innerHTML=`<div class="scene-header"><h3>${scene.toUpperCase()}</h3><span id="scene-time-${scene}">—</span></div><div class="scene-visual"><img id="scene-image-${scene}" alt="Scene ${scene.toUpperCase()} generated result" hidden><span id="scene-waiting-${scene}">Waiting for an image</span></div><div class="scene-content"><span class="description-label">Generation instruction</span><p id="scene-caption-${scene}" class="scene-caption">No generation instruction yet.</p><div class="scene-notes" id="scene-notes-${scene}" aria-label="What happened in the last generation"></div><label class="distance-label">Time distance <span class="field-note">Past − / Future +</span><div class="distance-field"><input type="number" min="-3600" max="3600" step="1" data-setting="scenes.${scene}.distanceSec" form="settings-form" aria-label="${scene.toUpperCase()} time distance"><span>sec</span></div></label><label>Instructions · Continuous <span class="field-note">Every generation</span><textarea data-setting="scenes.${scene}.continuous" form="settings-form" maxlength="4000" aria-label="${scene.toUpperCase()} continuous prompt" placeholder="Add a direction…"></textarea></label><label>Instructions · One shot <span class="field-note">Next generation</span><textarea data-setting="scenes.${scene}.oneShot" form="settings-form" maxlength="4000" aria-label="${scene.toUpperCase()} one shot prompt" placeholder="For the next image only…"></textarea></label><p class="field-note direction-note" id="direction-note-${scene}"></p><p class="scenario-prompt" id="scenario-prompt-${scene}"></p></div>`;
+  article.innerHTML=`<div class="scene-header"><h3>${scene.toUpperCase()}</h3><span id="scene-time-${scene}">—</span></div><div class="scene-visual"><img id="scene-image-${scene}" alt="Scene ${scene.toUpperCase()} generated result" hidden><span id="scene-waiting-${scene}">Waiting for an image</span></div><div class="scene-content"><span class="description-label">Generation instruction</span><p id="scene-caption-${scene}" class="scene-caption">No generation instruction yet.</p><div class="scene-notes" id="scene-notes-${scene}" aria-label="What happened in the last generation"></div><label class="distance-label">Time distance <span class="field-note">Past − / Future +</span><div class="distance-field"><input type="number" min="-86400" max="86400" step="1" data-setting="scenes.${scene}.distanceSec" form="settings-form" aria-label="${scene.toUpperCase()} time distance"><span>sec</span></div></label><label>Instructions · Continuous <span class="field-note">Every generation</span><textarea data-setting="scenes.${scene}.continuous" form="settings-form" maxlength="4000" aria-label="${scene.toUpperCase()} continuous prompt" placeholder="Add a direction…"></textarea></label><label>Instructions · One shot <span class="field-note">Next generation</span><textarea data-setting="scenes.${scene}.oneShot" form="settings-form" maxlength="4000" aria-label="${scene.toUpperCase()} one shot prompt" placeholder="For the next image only…"></textarea></label><p class="field-note direction-note" id="direction-note-${scene}"></p><p class="scenario-prompt" id="scenario-prompt-${scene}"></p></div>`;
   $('scene-cards').append(article);
   for(const [kind,key] of [['continuous','continuous'],['oneShot','oneShot']])article.querySelector(`[data-setting="scenes.${scene}.${key}"]`).closest('label').append(personReferenceRow(scene,kind));
   const indicator=document.createElement('span');indicator.className='generation-indicator';indicator.textContent='GENERATING';
@@ -241,21 +249,28 @@ document.addEventListener('change',event=>{
 });
 function mmss(seconds){const n=Math.max(0,Math.floor(seconds||0));return `${Math.floor(n/60)}:${String(n%60).padStart(2,'0')}`;}
 function connection(connected,message){
-  online=connected;document.body.classList.toggle('offline',!online);
+  const recovered=connected&&!online;online=connected;document.body.classList.toggle('offline',!online);
   $('connection').textContent=message;$('connection-dot').className='dot '+(online?'online':'offline');
   dirtyLabel();updateButtons();
+  if(recovered&&typeof restartPreviewStream==='function'&&typeof previewStreaming!=='undefined')restartPreviewStream();
 }
 // Directions (Instructions · Continuous / One shot and their person images) stay editable while a scenario owns the layout.
 const isDirectionSetting=key=>/^scenes\.[abc]\.(continuous|oneShot|continuousPersonReferenceIds|oneShotPersonReferenceIds)$/.test(key||'');
 let directionSaveTimer=null;
 function scheduleDirectionSave(){
-  if(!latest?.scenario?.ownsLayout||!dirty.size||[...dirty].some(path=>!isDirectionSetting(path)))return;
+  if(!dirty.size||[...dirty].some(path=>!isDirectionSetting(path)))return;
   clearTimeout(directionSaveTimer);
   directionSaveTimer=setTimeout(async()=>{
     if(busy||!online||uncertain){scheduleDirectionSave();return;}
-    try{await apply();notice('Direction saved · applies at the next generation.');}catch(error){notice(error.message,true);}
+    const keys=[...dirty];try{await apply();notice('Direction saved · applies at the next generation.');directionSavedHint(keys);}catch(error){notice(error.message,true);}
   },1000);
 }
+function directionSavedHint(keys){ // brief "saved" hint next to each saved direction field
+  for(const key of keys){const el=document.querySelector('[data-setting="'+key+'"]');if(!el)continue;
+    let hint=el.parentElement.querySelector('.direction-saved');if(!hint){hint=document.createElement('span');hint.className='direction-saved subtle';el.after(hint);}
+    hint.textContent='saved';hint.hidden=false;clearTimeout(hint._t);hint._t=setTimeout(()=>{hint.hidden=true;},2500);}
+}
+document.addEventListener('focusout',event=>{const el=event.target.closest?.('[data-setting]');if(el&&isDirectionSetting(el.dataset.setting)&&dirty.has(el.dataset.setting))scheduleDirectionSave();});
 function updateButtons(){
   const blocked=busy||!online||uncertain;
   const running=latest?.capture?.phase==='generating'||latest?.capture?.phase==='requested';
@@ -274,6 +289,8 @@ function updateButtons(){
   $('per-scene-toggle').disabled=blocked||!!scenarioOwns;
   $('pause-scenario').disabled=blocked||!['running','paused'].includes(latest?.scenario?.state);
   $('stop-scenario').disabled=blocked||!scenarioOwns;
+  // Next ▶ only at a CSV wait row; while a generation runs the server refuses it with a notice (the wait stays).
+  $('next-scenario').disabled=blocked||latest?.scenario?.state!=='waiting';
   $('select-input').disabled=blocked||(!latest?.replay?.active&&latest?.runtime!=='native');
   renderPersonReferences();
   dirtyLabel();
@@ -369,7 +386,10 @@ function render(state){
   }
   renderExternal(state.scenarioLibrary);
   const scenario=state.scenario;
-  $('scenario-state').textContent=scenario.state;
+  const waitingAt=scenario.state==='waiting'&&scenario.waiting?scenario.waiting:null;
+  $('scenario-state').textContent=waitingAt?['WAITING',waitingAt.label,`${scenario.segment}/${scenario.segments}`].filter(Boolean).join(' · '):scenario.state;
+  $('scenario-state').classList.toggle('busy',!!waitingAt);
+  $('next-scenario').title=waitingAt?`Continue to segment ${scenario.segment+1}/${scenario.segments}`+(waitingAt.timeoutSec!=null?` · continues by itself after ${waitingAt.timeoutSec}s`:''):'Available when the scenario stops at a wait row';
   const previewOnly=!!state.settings.scenarioPreview;
   const playLabel=previewOnly?'Preview / Restart':'Play / Restart';
   if($('play-scenario').textContent!==playLabel)$('play-scenario').textContent=playLabel;
@@ -464,6 +484,7 @@ $('recheck-state').onclick=async()=>{
 };
 for(const [id,action] of Object.entries({'run':'generation.resume','pause-generation':'generation.pause','generate':'generation.generate','cancel':'generation.cancel','save-project':'project.save','pause-scenario':'scenario.pause','stop-scenario':'scenario.stop','shuffle':'display.shuffle','reset-layout':'display.reset','show-outputs':'display.show','hide-outputs':'display.hide'}))$(id).onclick=()=>perform(action,{},id==='run'||id==='generate');
 $('play-scenario').onclick=()=>perform('scenario.play',{},true);
+$('next-scenario').onclick=()=>perform('scenario.next',{});
 $('load-scenario').onclick=()=>perform('scenario.load',{file:$('scenario-file').value});
 $('input-set').addEventListener('change',()=>{inputSelection=$('input-set').value;$('input-camera-index').hidden=inputSelection!=='camera';});
 $('input-camera-index').addEventListener('change',()=>{$('input-camera-index').dataset.touched='1';});
@@ -517,7 +538,7 @@ $('scenario-upload').onchange=async event=>{
   if(busy||!online||uncertain){event.target.value='';return;}
   const files=[...event.target.files];if(!files.length)return;
   const csv=files.filter(f=>f.name.toLowerCase().endsWith('.csv'));
-  if(csv.length!==1){notice('Select one CSV and its PNG images together.',true);return;}
+  if(csv.length!==1){notice('Select one CSV and its PNG/JPEG images together.',true);return;}
   busy=true;epoch++;updateButtons();
   try{
     const assets=[];let total=0;
@@ -573,17 +594,55 @@ async function refreshConeResults(){
 }
 function setLiveLabel(){const i=latest?.cameraIndex;$('input-preview-label').textContent=Number.isInteger(i)?'Live · cam '+i:'Live';}
 const STREAM_URL=API+'/input-preview/stream';
-let previewStreaming=false,streamBlockedUntil=0;
-function startPreviewStream(image){
+let previewStreaming=false,streamBlockedUntil=0,streamFails=0,streamStartedAt=0,streamRetryTimer=null,streamProbe=0,watchLast=null,watchSame=0;
+function previewNote(text){
+  let el=$('input-preview-note');
+  if(!el){el=document.createElement('div');el.id='input-preview-note';el.className='subtle preview-note';$('input-preview').closest('.input-panel').querySelector('.input-visual').after(el);}
+  el.textContent=text||'';el.hidden=!text;
+}
+// Drop a dead/black/frozen stream: show stills at once, retry the stream with exponential backoff (10 s up to 60 s).
+function dropPreviewStream(reason,status){
+  const image=$('input-preview');image.onerror=null;previewStreaming=false;streamProbe++;image.removeAttribute('src');image.src='';image.removeAttribute('src');
+  streamFails++;const delay=Math.min(60000,10000*2**(streamFails-1));streamBlockedUntil=Date.now()+delay;
+  previewNote(status===429?'Stream unavailable (429): showing stills':'Stream reconnecting…');
+  clearTimeout(streamRetryTimer);streamRetryTimer=setTimeout(()=>{if(!previewStreaming)refreshInputPreview();},delay+50);
+  watchLast=null;watchSame=0;refreshInputPreview();
+}
+// Restart the stream once without penalty (server restart / reconnect).
+function restartPreviewStream(){
+  const image=$('input-preview');image.onerror=null;previewStreaming=false;streamProbe++;image.removeAttribute('src');
+  streamFails=0;streamBlockedUntil=0;watchLast=null;watchSame=0;previewNote('');refreshInputPreview();
+}
+async function startPreviewStream(image){
   if(previewStreaming||Date.now()<streamBlockedUntil)return false;
-  previewStreaming=true;
-  image.onerror=()=>{ // 404/409/429/502 or dropped stream: back to 1 s polling, retry the stream after 30 s
-    image.onerror=null;previewStreaming=false;streamBlockedUntil=Date.now()+30000;image.removeAttribute('src');refreshInputPreview();
-  };
-  image.src=STREAM_URL;image.hidden=false;image.alt='Current camera input (live stream)';
+  previewStreaming=true;const ticket=++streamProbe;
+  const url=STREAM_URL; // the proxy rejects query strings (400), so no cache-busting parameter
+  try{ // probe: a 429/4xx/5xx is reported as a note instead of a silent black <img>
+    const abort=new AbortController(),response=await fetch(url,{signal:abort.signal,cache:'no-store'});abort.abort();
+    if(ticket!==streamProbe)return true;
+    if(!response.ok){dropPreviewStream('http',response.status);return true;}
+  }catch{if(ticket!==streamProbe)return true;dropPreviewStream('probe',0);return true;}
+  image.onerror=()=>dropPreviewStream('error',0);
+  streamStartedAt=Date.now();image.src=STREAM_URL;image.hidden=false;image.alt='Current camera input (live stream)';
   setLiveLabel();$('input-preview-label').title='Live camera stream';
   return true;
 }
+const watchCanvas=document.createElement('canvas');watchCanvas.width=64;watchCanvas.height=36;
+setInterval(()=>{ // watchdog: black, frozen or empty stream -> stills + backoff retry
+  if(!previewStreaming||document.hidden)return;
+  const image=$('input-preview');if(Date.now()-streamStartedAt<5000||!image.getAttribute('src'))return;
+  if(!image.naturalWidth){dropPreviewStream('empty',0);return;}
+  try{
+    const ctx=watchCanvas.getContext('2d',{willReadFrequently:true});ctx.drawImage(image,0,0,64,36);
+    const d=ctx.getImageData(0,0,64,36).data;let sum=0,hash=0;
+    for(let i=0;i<d.length;i+=4){sum+=d[i]+d[i+1]+d[i+2];hash=(hash*31+d[i]+(d[i+1]<<1)+(d[i+2]<<2))|0;}
+    const mean=sum/(d.length/4*3);
+    if(mean<6){dropPreviewStream('black',0);return;}
+    watchSame=hash===watchLast?watchSame+1:1;watchLast=hash;
+    if(watchSame>=3){dropPreviewStream('frozen',0);return;}
+    if(streamFails&&Date.now()-streamStartedAt>9000){streamFails=0;previewNote('');}
+  }catch{/* canvas unreadable: leave the stream alone */}
+},4000);
 async function refreshInputPreview(){
   if(previewStreaming){
     // Stream alive: no polling, unless the input is no longer the live camera.
@@ -593,7 +652,7 @@ async function refreshInputPreview(){
   if(previewPolling||document.hidden)return;previewPolling=true;
   try{
     const frame=await json(API+'/input-preview');
-    if(frame.kind==='camera'&&!/^REMOTE/.test($('input-kind').textContent||'')&&startPreviewStream($('input-preview')))return;
+    if(frame.kind==='camera'&&!/^REMOTE/.test($('input-kind').textContent||'')&&await startPreviewStream($('input-preview')))return;
     if(typeof frame.dataUrl!=='string'||frame.dataUrl.length>12*1024*1024||!/^data:image\/(jpeg|png);base64,[A-Za-z0-9+/]+=*$/.test(frame.dataUrl))throw Error('Invalid input preview');
     const image=$('input-preview');if(image.getAttribute('src')!==frame.dataUrl)image.src=frame.dataUrl;
     image.hidden=false;image.alt=frame.kind==='replay'?'Current replay input':'Current camera input';

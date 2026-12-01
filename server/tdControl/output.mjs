@@ -1,5 +1,6 @@
 import {validateSnapshot, worldTime, temporalLabel, captionLines, shouldAcceptSnapshot, validateClock, displayStatusMessage} from './timeline.mjs';
 import {faceBlurKey,faceBlurImage,faceBlurNotice} from './face-blur.mjs';
+import {createNoise} from './noise.mjs';
 
 const el = Object.fromEntries(['visual','frames','frame','frame-next','waiting','connection','caption','first-line','second-line','badge','fullscreen'].map(id => [id, document.getElementById(id)]));
 const slot = location.pathname.match(/^\/control\/output\/([1-4])\/?$/)?.[1];
@@ -11,6 +12,9 @@ let lastContact = 0, polling = null, busy = false, idleTimer = null;
 const FADE_MS=800, BLACK_HOLD_MS=120;
 function timingMs(key,fallback){const n=latest?.view?.[key];return Number.isInteger(n)&&n>=0&&n<=10000?n:fallback;}
 let activeLayer=el.frame, outgoingLayer=null, crossTimer=null, originalTimer=null, effectMode='none', pendingImage=null;
+// Glitch noise over the picture (Mapping → Noise). It lives inside #frames, so fades and HIDE act on it too.
+// It shows the picture itself with the noise on it, so it pauses while a crossfade runs (two pictures are visible then).
+const noise=createNoise(el.frames,()=>visible&&!outgoingLayer?activeLayer:null);
 const fadedBatches=new Set();
 // ?debug=1 only: lightweight record of image switches and fades (window.__screenEvents) for scripts/screen-fade-check.mjs.
 const debugEvents=/[?&]debug=1(?:&|$)/.test(String(location.search||''))?(globalThis.__screenEvents=[]):null;
@@ -71,6 +75,7 @@ function applyView() {
   // HIDE is immediate, never exposes a newly decoded image through a fading parent.
   el.visual.style.opacity=view.visible===false?'0':'1';
   if(view.visible===false){finishCrossfade();cancelOriginal();}
+  noise.update(view);
   el.badge.hidden=view.labels===false;
   el['first-line'].hidden=view.subtitles===false||!el['first-line'].textContent;
   el['second-line'].hidden=view.subtitles===false;
@@ -168,7 +173,7 @@ function accept(data) {
     const info={captureId:snapshot.content.captureId||null,sceneKey:snapshot.content.sceneKey||null,contentChanged,hadVisible,effectMode};
     dbg('arrived',info);
     const loadedMs=Math.round(performance.now()-pending.startedAt);if(loadedMs>=1000)reportDisplayError({kind:'slow-image',detail:String(snapshot.content.imageUrl).slice(-80),ms:loadedMs});
-    const commit=()=>{setLoading(false);activeLayer=incoming;pendingImage=null;visible=snapshot.content;visibleRenderKey=identity;clock=snapshot.clock;clockAt=pending.receivedAt;el.waiting.hidden=true;installCaption(visible);message('');};
+    const commit=()=>{setLoading(false);activeLayer=incoming;pendingImage=null;visible=snapshot.content;visibleRenderKey=identity;clock=snapshot.clock;clockAt=pending.receivedAt;el.waiting.hidden=true;installCaption(visible);message('');noise.refresh();};
     if(hadVisible&&effectMode==='crossfade'&&latest?.view?.visible!==false){
       commit();dbg('swap',info);
       outgoingLayer=previous;previous.style.zIndex='1';previous.style.opacity='1';previous.hidden=false;
@@ -198,6 +203,28 @@ function flushDisplayErrors() {
 }
 window.addEventListener('error',event=>reportDisplayError({kind:'js-error',detail:String(event.message||event.error).slice(0,200)}));
 window.addEventListener('unhandledrejection',event=>reportDisplayError({kind:'js-error',detail:String(event.reason?.message||event.reason).slice(0,200)}));
+// 2026-11-12 "Outputs 1–4 (2×2)" (Mapping source quad): this screen embeds screen-1..4, each with its own fades, captions,
+// face blur and noise. An embedded screen never builds another grid (no endless nesting) and has no Full screen button.
+const embedded=(()=>{try{return window.self!==window.top;}catch{return true;}})();
+if(embedded)document.body.classList.add('embedded');
+let quadKey=null,quadEl=null;
+function leaveQuad(){if(!quadEl)return;quadEl.remove();quadEl=null;quadKey=null;document.body.classList.remove('quad');}
+function showQuad(data){
+  lastContact=performance.now();errorNotice='';
+  loadToken++;pendingImage=null;finishCrossfade();cancelOriginal();visible=null;visibleRenderKey=null;latest=null;
+  el.frame.hidden=true;el['frame-next'].hidden=true;el.caption.hidden=true;noise.update({});renderNotice();
+  if(embedded){leaveQuad();el.waiting.hidden=false;el.waiting.textContent='Outputs 1–4 (2×2) is not shown inside another 2×2 screen';return;}
+  el.waiting.hidden=true;
+  document.title=`${data.screen?.label||id} — Speculative Memory`;
+  const screens=(Array.isArray(data.quad?.screens)?data.quad.screens:[]).filter(s=>/^screen-[1-9][0-9]{0,2}$/.test(s)).slice(0,4);
+  const key=JSON.stringify(screens);
+  if(!quadEl){quadEl=document.createElement('div');quadEl.id='quad';el.visual.parentElement.append(quadEl);document.body.classList.add('quad');}
+  if(key!==quadKey){
+    quadKey=key;
+    quadEl.replaceChildren(...screens.map(s=>{const frame=document.createElement('iframe');frame.src='/control/screen/'+s;frame.title=s;frame.setAttribute('aria-label',s);frame.setAttribute('scrolling','no');return frame;}));
+  }
+  quadEl.hidden=data.view?.visible===false;
+}
 let fetchStarted=0;
 async function fetchSnapshot() {
   if (busy || !api) return;
@@ -208,6 +235,8 @@ async function fetchSnapshot() {
     const json=await response.json();
     const took=performance.now()-fetchStarted;if(took>1000)reportDisplayError({kind:'slow-response',detail:'snapshot',ms:Math.round(took)});
     errorNotice='';
+    if(json?.output?.source==='quad'){showQuad(json);return;}
+    leaveQuad();
     accept(json);
   } catch (error) {
     const d=describeFetchError(error);message(d.text);reportDisplayError({kind:d.kind,detail:String(error?.message||error).slice(0,200),ms:Math.round(performance.now()-fetchStarted)});
@@ -224,9 +253,11 @@ if (!id) {
   setInterval(tick, 250);
 }
 async function fullscreen() {
+  // iPad Safari only has the webkit-prefixed calls on older versions.
+  const root=document.documentElement;
   try {
-    if (document.fullscreenElement) await document.exitFullscreen();
-    else await document.documentElement.requestFullscreen();
+    if (document.fullscreenElement||document.webkitFullscreenElement) await (document.exitFullscreen||document.webkitExitFullscreen).call(document);
+    else await (root.requestFullscreen||root.webkitRequestFullscreen).call(root);
   } catch (error) { message('Fullscreen unavailable'); }
 }
 el.fullscreen.onclick = fullscreen;
@@ -234,10 +265,21 @@ el.fullscreen.onclick = fullscreen;
 const INFO_KEY='sm-info-hidden';
 function setInfoHidden(hidden){document.body.classList.toggle('info-hidden',hidden);try{localStorage.setItem(INFO_KEY,hidden?'1':'0');}catch{}}
 try{if(localStorage.getItem(INFO_KEY)==='1')document.body.classList.add('info-hidden');}catch{}
-document.addEventListener('dblclick',event=>{if(event.target?.closest?.('button'))return;setInfoHidden(!document.body.classList.contains('info-hidden'));});
-window.addEventListener('keydown', event => { if (event.key.toLowerCase() === 'f') fullscreen(); });
-window.addEventListener('pointermove', () => {
+function toggleInfo(){setInfoHidden(!document.body.classList.contains('info-hidden'));}
+function wake(){
   document.body.classList.remove('idle');
   clearTimeout(idleTimer); idleTimer = setTimeout(() => document.body.classList.add('idle'), 2500);
+}
+// 2026-11-13 (iPad, 2×2): every touch lands inside an embedded screen, so the outer page never saw a pointer move and its
+// Full screen button stayed idle-hidden; a double-tap could not bring the overlays back either. Embedded screens pass both up.
+const toParent=type=>{if(embedded)try{window.parent.postMessage({type},location.origin);}catch{}};
+document.addEventListener('dblclick',event=>{if(event.target?.closest?.('button'))return;toggleInfo();toParent('sm-dblclick');});
+window.addEventListener('keydown', event => { if (event.key.toLowerCase() === 'f') fullscreen(); });
+window.addEventListener('pointermove', () => {wake();toParent('sm-activity');});
+window.addEventListener('pointerdown', () => {wake();toParent('sm-activity');});
+window.addEventListener('message', event => {
+  if (event.origin !== location.origin || !quadEl) return;
+  if (event.data?.type === 'sm-activity') wake();
+  else if (event.data?.type === 'sm-dblclick') toggleInfo();
 });
 idleTimer = setTimeout(() => document.body.classList.add('idle'), 2500);
